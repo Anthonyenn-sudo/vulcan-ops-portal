@@ -151,19 +151,33 @@ export function HomePage() {
         <div className="mt-3 grid gap-3 sm:grid-cols-2">
           {visibleEntities.map((ent) => {
             const hex = ENTITY_META[ent.code as EntityCode]?.hex ?? ent.accent_hex;
+            const logoMap: Record<string, string> = {
+              VCH: '/logos/vulcan.webp',
+              SCL: '/logos/saahene.webp',
+              VNR: '/logos/vnr.png',
+              ALP: '/logos/alp.webp',
+            };
             return (
               <div
                 key={ent.id}
-                className="flex items-start gap-3.5 rounded-xl border border-stone-300/80 bg-white p-4"
+                className="flex items-start gap-4 rounded-xl border border-stone-300/80 bg-white p-4"
               >
-                <span
-                  className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-md font-[var(--font-mono)] text-[11px] font-bold text-white"
-                  style={{ backgroundColor: hex }}
+                <div
+                  className="flex h-12 w-24 shrink-0 items-center justify-center rounded-lg border border-stone-200 bg-white px-2"
+                  style={{ borderLeftWidth: '3px', borderLeftColor: hex }}
                 >
-                  {ent.code}
-                </span>
+                  <img
+                    src={logoMap[ent.code] ?? '/logos/vulcan.webp'}
+                    alt={ent.name}
+                    className="max-h-7 w-full object-contain"
+                  />
+                </div>
                 <div className="min-w-0">
-                  <p className="font-[var(--font-display)] text-sm font-bold text-[#0B0F17]">{ent.name}</p>
+                  <div className="flex items-center gap-2">
+                    <p className="font-[var(--font-display)] text-sm font-bold text-[#0B0F17] truncate">
+                      {ent.name}
+                    </p>
+                  </div>
                   <p className="mt-0.5 text-xs leading-relaxed text-stone-500">{ent.scope_summary}</p>
                 </div>
               </div>

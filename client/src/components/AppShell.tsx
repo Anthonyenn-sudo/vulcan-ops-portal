@@ -52,16 +52,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       >
         <div className="flex h-16 items-center justify-between border-b border-stone-200 px-4">
           <div className="flex items-center gap-3 overflow-hidden">
-            <BrandMark accentHex={activeAccentHex} size="sm" />
-            {!collapsed && (
-              <div className="min-w-0">
-                <p className="font-[var(--font-display)] text-sm font-extrabold tracking-tight truncate">
-                  Vulcan Group
-                </p>
-                <p className="font-[var(--font-mono)] text-[10px] uppercase tracking-[0.12em] text-stone-500 truncate">
-                  Ops Portal
-                </p>
-              </div>
+            {collapsed ? (
+              <span
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md font-[var(--font-display)] text-sm font-extrabold text-white"
+                style={{ backgroundColor: entityFilter === 'ALL' ? '#065F46' : activeAccentHex }}
+              >
+                V
+              </span>
+            ) : (
+              <BrandMark size="sm" wordmark />
             )}
           </div>
           <button
