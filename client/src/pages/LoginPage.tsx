@@ -299,9 +299,26 @@ export function LoginPage() {
               </div>
             </div>
 
-            <p className="mt-7 text-[11px] text-stone-400">
-              Need access? Contact your Vulcan Group System Administrator.
-            </p>
+            <div className="mt-7 text-[11px] leading-relaxed text-stone-500">
+              <p>Need access? Contact your System Administrator:</p>
+              <p className="mt-1 flex flex-wrap items-center justify-center gap-x-2 gap-y-0.5">
+                <a
+                  href="mailto:anthony.enninful@vulcan.com.gh?subject=Vulcan%20Ops%20Portal%20Access%20Request"
+                  className="font-semibold text-[#065F46] hover:underline"
+                >
+                  anthony.enninful@vulcan.com.gh
+                </a>
+                <span className="text-stone-300">·</span>
+                <a
+                  href="https://wa.me/233245317199?text=Hi%20Anthony%2C%20I%20need%20access%20to%20the%20Vulcan%20Group%20Operations%20Portal."
+                  target="_blank"
+                  rel="noreferrer"
+                  className="font-semibold text-[#065F46] hover:underline tabular-nums"
+                >
+                  +233 24 531 7199 (WhatsApp)
+                </a>
+              </p>
+            </div>
           </div>
         </div>
       </motion.div>
