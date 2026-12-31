@@ -1,18 +1,21 @@
-import React from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
-import { motion } from 'motion/react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   Bell,
   Books,
   CalendarBlank,
+  CheckCircle,
   CheckSquareOffset,
   GearSix,
   House,
   Receipt,
   SignOut,
+  WarningCircle,
 } from '@phosphor-icons/react';
 import { useApp } from '../context/AppContext';
-import { cn, ENTITY_META, getInitials, hasRole, ROLE_LABELS } from '../lib/utils';
+import { api } from '../lib/api';
+import { cn, ENTITY_META, formatShortDate, getInitials, hasRole, ROLE_LABELS } from '../lib/utils';
 import type { EntityFilter } from '../types';
 import { BrandMark } from './BrandMark';
 import { ToastStack } from './Toasts';
@@ -25,12 +28,64 @@ const NAV_ITEMS = [
   { to: '/hub', label: 'Hub', icon: Books },
 ];
 
+interface NotificationItem {
+  id: string;
+  kind: 'ACTION' | 'ACTIVITY';
+  module: string;
+  recordId: number;
+  title: string;
+  subtitle: string;
+  href: string;
+  createdAt: string;
+  urgent: boolean;
+}
+
 export function AppShell({ children }: { children: React.ReactNode }) {
   const { user, logout, entityFilter, setEntityFilter, activeAccentHex } = useApp();
   const location = useLocation();
   const navigate = useNavigate();
 
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [notifCount, setNotifCount] = useState(0);
+  const [notifItems, setNotifItems] = useState<NotificationItem[]>([]);
+  const [notifLoading, setNotifLoading] = useState(false);
+  const notifRef = useRef<HTMLDivElement>(null);
+
   const canAdmin = hasRole(user?.roles, 'SYS_ADMIN', 'SENIOR_MGMT', 'ADMIN');
+
+  const loadNotifications = useCallback(async () => {
+    if (!user) return;
+    setNotifLoading(true);
+    try {
+      const res = await api<{ actionCount: number; items: NotificationItem[] }>(
+        '/api/notifications'
+      );
+      setNotifCount(res.actionCount);
+      setNotifItems(res.items);
+    } catch {
+      // silent background failure
+    } finally {
+      setNotifLoading(false);
+    }
+  }, [user]);
+
+  useEffect(() => {
+    loadNotifications();
+    const timer = setInterval(loadNotifications, 60_000);
+    return () => clearInterval(timer);
+  }, [loadNotifications, location.pathname]);
+
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (notifRef.current && !notifRef.current.contains(e.target as Node)) {
+        setNotifOpen(false);
+      }
+    };
+    if (notifOpen) {
+      document.addEventListener('mousedown', onDocClick);
+    }
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, [notifOpen]);
 
   const switcherOptions: { code: EntityFilter; label: string; hex: string }[] = [
     { code: 'ALL', label: 'All Companies', hex: '#0B0F17' },
@@ -42,15 +97,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="min-h-screen bg-[#ECEEF2] text-[#0B0F17]">
-      {/* Unified Top Header (PC inspired floating pill nav bar + Mobile compact bar) */}
+      {/* Unified Top Header (PC floating pill nav + Mobile compact bar) */}
       <header className="sticky top-0 z-30 border-b border-slate-200/70 bg-white/95 backdrop-blur-md safe-top">
-        <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-4 px-4 sm:px-6 lg:h-[74px] lg:px-8">
+        <div className="mx-auto flex h-16 w-[98vw] items-center justify-between gap-4 px-2 sm:px-3 lg:h-[74px]">
           {/* Left: Real Vulcan Parent Logo */}
           <NavLink to="/" className="flex shrink-0 items-center">
             <BrandMark size="sm" wordmark />
           </NavLink>
 
-          {/* Center (PC): Floating Pill Navigation Bar (inspired by Elegostra header) */}
+          {/* Center (PC): Floating Pill Navigation Bar */}
           <nav
             aria-label="Primary"
             className="hidden items-center gap-0.5 rounded-full bg-white p-1.5 shadow-[0_6px_24px_-10px_rgba(15,23,42,0.12)] ring-1 ring-slate-200/80 lg:flex"
@@ -81,17 +136,124 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             })}
           </nav>
 
-          {/* Right: Crisp Rounded-Square Icon Buttons + User Avatar (PC & Mobile) */}
+          {/* Right: Notifications, Admin, Sign out, User Avatar */}
           <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => navigate('/memos')}
-              title="Approvals & Notifications"
-              className="hidden h-10 w-10 items-center justify-center rounded-xl bg-slate-50 text-slate-700 ring-1 ring-slate-200/80 transition hover:bg-slate-100 lg:flex"
-              aria-label="Notifications"
-            >
-              <Bell size={19} weight="regular" />
-            </button>
+            {/* Live Notifications Bell + Popover */}
+            <div ref={notifRef} className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setNotifOpen((o) => {
+                    const next = !o;
+                    if (next) loadNotifications();
+                    return next;
+                  });
+                }}
+                title="Notifications"
+                aria-label="Notifications"
+                className={cn(
+                  'relative flex h-10 w-10 items-center justify-center rounded-xl ring-1 transition',
+                  notifOpen
+                    ? 'bg-[#111315] text-white ring-[#111315]'
+                    : 'bg-slate-50 text-slate-700 ring-slate-200/80 hover:bg-slate-100'
+                )}
+              >
+                <Bell size={19} weight={notifOpen ? 'fill' : 'regular'} />
+                {notifCount > 0 && (
+                  <span className="absolute -right-1 -top-1 flex h-5 min-w-[20px] items-center justify-center rounded-full bg-[#BE123C] px-1 text-[10px] font-bold text-white ring-2 ring-white tabular-nums">
+                    {notifCount > 9 ? '9+' : notifCount}
+                  </span>
+                )}
+              </button>
+
+              <AnimatePresence>
+                {notifOpen && (
+                  <motion.div
+                    initial={{ opacity: 0, y: 8, scale: 0.97 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, y: 6, scale: 0.97 }}
+                    transition={{ type: 'spring', stiffness: 360, damping: 28 }}
+                    className="fixed inset-x-3 top-20 z-50 overflow-hidden rounded-2xl bg-white shadow-2xl ring-1 ring-slate-200 sm:absolute sm:inset-x-auto sm:right-0 sm:top-12 sm:w-96"
+                  >
+                    <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3">
+                      <div>
+                        <p className="font-[var(--font-display)] text-sm font-bold text-slate-900">
+                          Notifications
+                        </p>
+                        <p className="text-[11px] text-slate-500">
+                          {notifCount > 0
+                            ? `${notifCount} item${notifCount === 1 ? '' : 's'} awaiting your action`
+                            : 'No pending approvals'}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={loadNotifications}
+                        className="rounded-lg px-2 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-100"
+                      >
+                        Refresh
+                      </button>
+                    </div>
+
+                    <div className="max-h-[65vh] overflow-y-auto divide-y divide-slate-100">
+                      {notifLoading && notifItems.length === 0 ? (
+                        <p className="px-4 py-8 text-center text-xs text-slate-400">
+                          Loading alerts…
+                        </p>
+                      ) : notifItems.length === 0 ? (
+                        <div className="flex flex-col items-center py-10 text-center">
+                          <CheckCircle size={28} weight="duotone" className="text-emerald-500" />
+                          <p className="mt-2 text-xs font-semibold text-slate-700">
+                            You’re all caught up
+                          </p>
+                          <p className="text-[11px] text-slate-400">
+                            New approvals and updates will appear here.
+                          </p>
+                        </div>
+                      ) : (
+                        notifItems.map((n) => (
+                          <button
+                            key={n.id}
+                            type="button"
+                            onClick={() => {
+                              setNotifOpen(false);
+                              navigate(n.href);
+                            }}
+                            className="flex w-full items-start gap-3 px-4 py-3 text-left transition hover:bg-slate-50"
+                          >
+                            <span
+                              className={cn(
+                                'mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg',
+                                n.urgent
+                                  ? 'bg-amber-50 text-amber-700'
+                                  : 'bg-slate-100 text-slate-500'
+                              )}
+                            >
+                              {n.urgent ? (
+                                <WarningCircle size={15} weight="fill" />
+                              ) : (
+                                <CheckCircle size={15} />
+                              )}
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate text-xs font-bold text-slate-900">
+                                {n.title}
+                              </p>
+                              <p className="mt-0.5 truncate text-[11px] text-slate-500">
+                                {n.subtitle}
+                              </p>
+                            </div>
+                            <span className="shrink-0 text-[10px] text-slate-400 tabular-nums">
+                              {formatShortDate(n.createdAt)}
+                            </span>
+                          </button>
+                        ))
+                      )}
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
 
             {canAdmin && (
               <button
@@ -106,7 +268,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 )}
                 aria-label="Admin & Domains"
               >
-                <GearSix size={19} weight={location.pathname.startsWith('/admin') ? 'fill' : 'regular'} />
+                <GearSix
+                  size={19}
+                  weight={location.pathname.startsWith('/admin') ? 'fill' : 'regular'}
+                />
               </button>
             )}
 
@@ -146,7 +311,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
         {/* Slim Secondary Entity Context Switcher Bar */}
         <div className="border-t border-slate-100 bg-slate-50/70">
-          <div className="mx-auto flex max-w-7xl items-center justify-between gap-3 px-4 py-2 sm:px-6 lg:px-8">
+          <div className="mx-auto flex w-[98vw] items-center justify-between gap-3 px-2 py-2 sm:px-3">
             <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
               {switcherOptions.map((opt) => {
                 const active = entityFilter === opt.code;
@@ -189,12 +354,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       </header>
 
-      {/* Main Content */}
-      <main className="mx-auto w-full max-w-7xl px-3 pb-24 pt-5 sm:px-6 lg:px-8 lg:pb-12 lg:pt-6">
+      {/* Main Content — uses 98vw */}
+      <main className="mx-auto w-[98vw] px-1 pb-24 pt-4 sm:px-2 lg:pb-12 lg:pt-5">
         {children}
       </main>
 
-      {/* Mobile Fixed 5-Item Thumb-Zone Bottom Bar (min 48x48px tap targets) */}
+      {/* Mobile Fixed 5-Item Thumb-Zone Bottom Bar */}
       <nav className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-200/90 bg-white/96 backdrop-blur-md safe-bottom lg:hidden">
         <div className="grid grid-cols-5">
           {NAV_ITEMS.map((item) => {

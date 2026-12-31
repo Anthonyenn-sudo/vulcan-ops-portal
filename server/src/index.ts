@@ -10,6 +10,7 @@ import { runMigrations } from './db/migrate.js';
 import { authRouter } from './routes/auth.js';
 import { adminRouter } from './routes/admin.js';
 import { procurementRouter } from './routes/procurement.js';
+import { notificationsRouter } from './routes/notifications.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -64,6 +65,7 @@ app.get('/api/entities', async (_req, res) => {
 app.use('/api/auth', authRouter);
 app.use('/api/admin', adminRouter);
 app.use('/api/procurement', procurementRouter);
+app.use('/api/notifications', notificationsRouter);
 
 // Serve compiled frontend in production
 const clientDist = path.resolve(__dirname, '../../client/dist');

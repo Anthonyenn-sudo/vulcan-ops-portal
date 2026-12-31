@@ -738,22 +738,25 @@ procurementRouter.post('/:id/mark-paid', requireAuth, upload.single('receipt'), 
   }
 });
 
-// Download quote scan or receipt file
+// Preview (inline) or download quote scan / receipt file
 procurementRouter.get('/file/:kind/:id', requireAuth, async (req, res, next) => {
   try {
     const pool = getPool();
     const kind = req.params.kind;
     const targetId = Number(req.params.id);
+    const forceDownload = req.query.download === '1';
     let relPath: string | null = null;
     let fileName = 'attachment';
+    let mimeType: string | null = null;
 
     if (kind === 'quote') {
       const [rows] = await pool.query<mysql.RowDataPacket[]>(
-        `SELECT storage_path, file_name FROM vendor_quotes WHERE id = ?`,
+        `SELECT storage_path, file_name, mime_type FROM vendor_quotes WHERE id = ?`,
         [targetId]
       );
       relPath = rows[0]?.storage_path ? String(rows[0].storage_path) : null;
       fileName = rows[0]?.file_name ? String(rows[0].file_name) : 'quote-scan';
+      mimeType = rows[0]?.mime_type ? String(rows[0].mime_type) : null;
     } else if (kind === 'receipt') {
       const [rows] = await pool.query<mysql.RowDataPacket[]>(
         `SELECT receipt_storage_path, receipt_file_name FROM finance_memos WHERE request_id = ?`,
@@ -772,7 +775,29 @@ procurementRouter.get('/file/:kind/:id', requireAuth, async (req, res, next) => 
       res.status(404).json({ error: 'File missing on server disk.' });
       return;
     }
-    res.download(abs, fileName);
+
+    if (forceDownload) {
+      res.download(abs, fileName);
+      return;
+    }
+
+    const ext = path.extname(fileName || relPath).toLowerCase();
+    const inferredMime =
+      mimeType ||
+      (ext === '.pdf'
+        ? 'application/pdf'
+        : ext === '.png'
+        ? 'image/png'
+        : ext === '.webp'
+        ? 'image/webp'
+        : ext === '.jpg' || ext === '.jpeg'
+        ? 'image/jpeg'
+        : 'application/octet-stream');
+
+    const safeName = fileName.replace(/"/g, '');
+    res.setHeader('Content-Type', inferredMime);
+    res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
+    fs.createReadStream(abs).pipe(res);
   } catch (err) {
     next(err);
   }

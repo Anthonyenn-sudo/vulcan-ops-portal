@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { motion } from 'motion/react';
 import {
+  ArrowSquareOut,
   ArrowUpRight,
   Camera,
   Check,
@@ -118,6 +120,7 @@ function getStageMeta(status: ProcurementStatus) {
 
 export function MemosPage() {
   const { user, entities, entityFilter, toast } = useApp();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [data, setData] = useState<ProcurementPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
@@ -158,6 +161,13 @@ export function MemosPage() {
         `/api/procurement?entity=${entityFilter}&status=${statusFilter}`
       );
       setData(res);
+      const deepId = searchParams.get('id');
+      if (deepId) {
+        const match = res.items.find((i) => i.id === Number(deepId));
+        if (match) openDetail(match);
+        searchParams.delete('id');
+        setSearchParams(searchParams, { replace: true });
+      }
     } catch (err) {
       toast('Could not load memos', err instanceof Error ? err.message : undefined, 'error');
     } finally {
@@ -168,7 +178,7 @@ export function MemosPage() {
   useEffect(() => {
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [entityFilter, statusFilter]);
+  }, [entityFilter, statusFilter, searchParams.get('id')]);
 
   const openDetail = (item: ProcurementRequest) => {
     setSelected(item);
@@ -875,9 +885,11 @@ export function MemosPage() {
                       {q.storage_path && (
                         <a
                           href={`/api/procurement/file/quote/${q.id}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
                           className="mt-2 inline-flex items-center gap-1 text-[11px] font-semibold text-[#064E3B] hover:underline"
                         >
-                          <DownloadSimple size={13} /> {q.file_name || 'Download scan'}
+                          <ArrowSquareOut size={13} /> Preview {q.file_name || 'quote file'}
                         </a>
                       )}
                       {selected.status === 'PENDING_QUOTE_SELECTION' && isExec && (
