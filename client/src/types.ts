@@ -53,6 +53,7 @@ export interface VendorQuote {
   file_name: string | null;
   mime_type: string | null;
   storage_path: string | null;
+  has_file?: boolean;
 }
 
 export interface FinanceMemo {
@@ -74,6 +75,7 @@ export interface FinanceMemo {
   finance_paid_at: string | null;
   payment_reference: string | null;
   receipt_file_name: string | null;
+  has_receipt?: boolean;
 }
 
 export interface AuditLog {

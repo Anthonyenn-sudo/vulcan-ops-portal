@@ -11,22 +11,8 @@ import { generateFinanceMemoPdf } from '../services/pdf.js';
 
 export const procurementRouter = Router();
 
-const uploadDir = path.join(config.uploadDir, 'procurement');
-fs.mkdirSync(uploadDir, { recursive: true });
-
-const storage = multer.diskStorage({
-  destination: (_req, _file, cb) => {
-    fs.mkdirSync(uploadDir, { recursive: true });
-    cb(null, uploadDir);
-  },
-  filename: (_req, file, cb) => {
-    const safe = file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_');
-    cb(null, `${Date.now()}-${Math.round(Math.random() * 1e6)}-${safe}`);
-  },
-});
-
 const upload = multer({
-  storage,
+  storage: multer.memoryStorage(),
   limits: { fileSize: config.maxUploadBytes },
 });
 
@@ -83,7 +69,10 @@ async function loadFullRequest(id: number): Promise<Record<string, unknown> | nu
   if (!row) return null;
 
   const [quotes] = await pool.query<mysql.RowDataPacket[]>(
-    `SELECT * FROM vendor_quotes WHERE request_id = ? ORDER BY id ASC`,
+    `SELECT id, request_id, vendor_name, currency, amount, notes, file_name, mime_type, storage_path,
+            (file_data IS NOT NULL OR storage_path IS NOT NULL) AS has_file,
+            created_at
+     FROM vendor_quotes WHERE request_id = ? ORDER BY id ASC`,
     [id]
   );
   const [splits] = await pool.query<mysql.RowDataPacket[]>(
@@ -94,7 +83,13 @@ async function loadFullRequest(id: number): Promise<Record<string, unknown> | nu
     [id]
   );
   const [memoRows] = await pool.query<mysql.RowDataPacket[]>(
-    `SELECT fm.*, gm.name AS gm_approver_name, fin.name AS finance_paid_by_name
+    `SELECT fm.id, fm.request_id, fm.ref_code, fm.beneficiary_name, fm.payment_details, fm.memo_body,
+            fm.approved_amount, fm.currency, fm.fx_rate_to_ghs, fm.gm_approver_id, fm.gm_approved_at,
+            fm.gm_comment, fm.is_locked, fm.locked_pdf_path, fm.finance_paid_by, fm.finance_paid_at,
+            fm.payment_reference, fm.receipt_file_name, fm.receipt_mime_type, fm.receipt_storage_path,
+            (fm.receipt_data IS NOT NULL OR fm.receipt_storage_path IS NOT NULL) AS has_receipt,
+            fm.created_at, fm.updated_at,
+            gm.name AS gm_approver_name, fin.name AS finance_paid_by_name
      FROM finance_memos fm
      LEFT JOIN users gm ON gm.id = fm.gm_approver_id
      LEFT JOIN users fin ON fin.id = fm.finance_paid_by
@@ -116,12 +111,13 @@ async function loadFullRequest(id: number): Promise<Record<string, unknown> | nu
     ...row,
     is_shared_split: Boolean(row.is_shared_split),
     sole_source_flag: Boolean(row.sole_source_flag),
-    quotes: quotes.map((q) => ({ ...q, amount: Number(q.amount) })),
+    quotes: quotes.map((q) => ({ ...q, amount: Number(q.amount), has_file: Boolean(q.has_file) })),
     splits: splits.map((s) => ({ ...s, percentage: Number(s.percentage) })),
     memo: memo
       ? {
           ...memo,
           is_locked: Boolean(memo.is_locked),
+          has_receipt: Boolean(memo.has_receipt),
           approved_amount: memo.approved_amount != null ? Number(memo.approved_amount) : null,
           fx_rate_to_ghs: memo.fx_rate_to_ghs != null ? Number(memo.fx_rate_to_ghs) : null,
         }
@@ -304,12 +300,16 @@ procurementRouter.post('/', requireAuth, upload.array('quoteFiles', 5), async (r
         }
       }
 
+      const fileIndices: number[] = Array.isArray(raw.quoteFileIndices)
+        ? raw.quoteFileIndices.map(Number)
+        : [];
       for (let i = 0; i < d.quotes.length; i++) {
         const q = d.quotes[i];
-        const f = files[i];
+        const filePos = fileIndices.length > 0 ? fileIndices.indexOf(i) : i;
+        const f = filePos >= 0 ? files[filePos] : undefined;
         await conn.execute(
-          `INSERT INTO vendor_quotes (request_id, vendor_name, currency, amount, notes, file_name, mime_type, storage_path)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO vendor_quotes (request_id, vendor_name, currency, amount, notes, file_name, mime_type, storage_path, file_data)
+           VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
           [
             newId,
             q.vendor_name.trim(),
@@ -318,7 +318,7 @@ procurementRouter.post('/', requireAuth, upload.array('quoteFiles', 5), async (r
             q.notes?.trim() ?? null,
             f?.originalname ?? null,
             f?.mimetype ?? null,
-            f ? path.join('procurement', f.filename) : null,
+            f?.buffer ?? null,
           ]
         );
       }
@@ -709,14 +709,15 @@ procurementRouter.post('/:id/mark-paid', requireAuth, upload.single('receipt'), 
     }
     await pool.execute(
       `UPDATE finance_memos
-       SET finance_paid_by = ?, finance_paid_at = ?, payment_reference = ?, receipt_file_name = ?, receipt_storage_path = ?, updated_at = ?
+       SET finance_paid_by = ?, finance_paid_at = ?, payment_reference = ?, receipt_file_name = ?, receipt_mime_type = ?, receipt_storage_path = NULL, receipt_data = ?, updated_at = ?
        WHERE request_id = ?`,
       [
         req.user!.id,
         now,
         paymentRef,
         file?.originalname ?? null,
-        file ? path.join('procurement', file.filename) : null,
+        file?.mimetype ?? null,
+        file?.buffer ?? null,
         now,
         id,
       ]
@@ -738,7 +739,7 @@ procurementRouter.post('/:id/mark-paid', requireAuth, upload.single('receipt'), 
   }
 });
 
-// Preview (inline) or download quote scan / receipt file
+// Preview (inline) or download quote scan / receipt file (reads from DB blob first, falls back to disk)
 procurementRouter.get('/file/:kind/:id', requireAuth, async (req, res, next) => {
   try {
     const pool = getPool();
@@ -748,40 +749,29 @@ procurementRouter.get('/file/:kind/:id', requireAuth, async (req, res, next) => 
     let relPath: string | null = null;
     let fileName = 'attachment';
     let mimeType: string | null = null;
+    let blobData: Buffer | null = null;
 
     if (kind === 'quote') {
       const [rows] = await pool.query<mysql.RowDataPacket[]>(
-        `SELECT storage_path, file_name, mime_type FROM vendor_quotes WHERE id = ?`,
+        `SELECT storage_path, file_name, mime_type, file_data FROM vendor_quotes WHERE id = ?`,
         [targetId]
       );
       relPath = rows[0]?.storage_path ? String(rows[0].storage_path) : null;
       fileName = rows[0]?.file_name ? String(rows[0].file_name) : 'quote-scan';
       mimeType = rows[0]?.mime_type ? String(rows[0].mime_type) : null;
+      blobData = rows[0]?.file_data ? Buffer.from(rows[0].file_data) : null;
     } else if (kind === 'receipt') {
       const [rows] = await pool.query<mysql.RowDataPacket[]>(
-        `SELECT receipt_storage_path, receipt_file_name FROM finance_memos WHERE request_id = ?`,
+        `SELECT receipt_storage_path, receipt_file_name, receipt_mime_type, receipt_data FROM finance_memos WHERE request_id = ?`,
         [targetId]
       );
       relPath = rows[0]?.receipt_storage_path ? String(rows[0].receipt_storage_path) : null;
       fileName = rows[0]?.receipt_file_name ? String(rows[0].receipt_file_name) : 'receipt';
+      mimeType = rows[0]?.receipt_mime_type ? String(rows[0].receipt_mime_type) : null;
+      blobData = rows[0]?.receipt_data ? Buffer.from(rows[0].receipt_data) : null;
     }
 
-    if (!relPath) {
-      res.status(404).json({ error: 'No uploaded file attached.' });
-      return;
-    }
-    const abs = path.join(config.uploadDir, relPath);
-    if (!fs.existsSync(abs)) {
-      res.status(404).json({ error: 'File missing on server disk.' });
-      return;
-    }
-
-    if (forceDownload) {
-      res.download(abs, fileName);
-      return;
-    }
-
-    const ext = path.extname(fileName || relPath).toLowerCase();
+    const ext = path.extname(fileName || relPath || '').toLowerCase();
     const inferredMime =
       mimeType ||
       (ext === '.pdf'
@@ -796,7 +786,27 @@ procurementRouter.get('/file/:kind/:id', requireAuth, async (req, res, next) => 
 
     const safeName = fileName.replace(/"/g, '');
     res.setHeader('Content-Type', inferredMime);
-    res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
+    res.setHeader(
+      'Content-Disposition',
+      `${forceDownload ? 'attachment' : 'inline'}; filename="${safeName}"`
+    );
+
+    if (blobData && blobData.length > 0) {
+      res.send(blobData);
+      return;
+    }
+
+    if (!relPath) {
+      res.status(404).json({ error: 'No uploaded file attached.' });
+      return;
+    }
+    const abs = path.join(config.uploadDir, relPath);
+    if (!fs.existsSync(abs)) {
+      res.status(404).json({
+        error: 'This older file was cleared by a previous deploy. Please re-upload it so it is stored permanently in the database.',
+      });
+      return;
+    }
     fs.createReadStream(abs).pipe(res);
   } catch (err) {
     next(err);

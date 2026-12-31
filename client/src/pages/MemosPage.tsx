@@ -219,6 +219,9 @@ export function MemosPage() {
             : undefined,
           sole_source_flag: soleSource,
           sole_source_reason: soleSource ? soleReason.trim() : undefined,
+          quoteFileIndices: activeQuotes
+            .map((q, i) => (q.file ? i : -1))
+            .filter((i) => i >= 0),
           quotes: activeQuotes.map((q) => ({
             vendor_name: q.vendor_name.trim(),
             currency: q.currency,
@@ -842,6 +845,15 @@ export function MemosPage() {
               )}
             </div>
 
+            {selected.justification && (
+              <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-4 text-xs">
+                <p className="font-[var(--font-mono)] text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Brief Justification
+                </p>
+                <p className="mt-1.5 leading-relaxed text-slate-700">{selected.justification}</p>
+              </div>
+            )}
+
             {selected.sole_source_flag && (
               <div className="flex gap-2.5 rounded-2xl bg-amber-50 p-3.5 text-xs text-amber-950 ring-1 ring-amber-200">
                 <WarningCircle size={18} weight="fill" className="shrink-0 text-amber-600" />
@@ -881,15 +893,22 @@ export function MemosPage() {
                       <p className="mt-2 font-[var(--font-display)] text-lg font-extrabold tabular-nums text-slate-900">
                         {formatMoney(q.currency, q.amount)}
                       </p>
-                      {q.notes && <p className="mt-1 text-xs text-slate-500">{q.notes}</p>}
-                      {q.storage_path && (
+                      <div className="mt-2 rounded-xl bg-white/80 px-2.5 py-2 text-[11px] ring-1 ring-slate-200/70">
+                        <p className="font-[var(--font-mono)] text-[9px] font-bold uppercase tracking-wider text-slate-400">
+                          Delivery / Warranty
+                        </p>
+                        <p className="mt-0.5 text-slate-700 leading-snug">
+                          {q.notes?.trim() || 'No note provided'}
+                        </p>
+                      </div>
+                      {(q.has_file || q.storage_path || q.file_name) && (
                         <a
                           href={`/api/procurement/file/quote/${q.id}`}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="mt-2 inline-flex items-center gap-1 text-[11px] font-semibold text-[#064E3B] hover:underline"
+                          className="mt-2.5 inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-3 py-1.5 text-[11px] font-semibold text-[#064E3B] ring-1 ring-emerald-200/80 transition hover:bg-emerald-100"
                         >
-                          <ArrowSquareOut size={13} /> Preview {q.file_name || 'quote file'}
+                          <ArrowSquareOut size={13} weight="bold" /> View Quote
                         </a>
                       )}
                       {selected.status === 'PENDING_QUOTE_SELECTION' && isExec && (
