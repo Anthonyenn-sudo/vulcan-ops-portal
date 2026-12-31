@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { config } from './config.js';
 import { checkDbHealth, closePool, getPool } from './db/pool.js';
+import { runMigrations } from './db/migrate.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -64,17 +65,32 @@ if (fs.existsSync(clientDist)) {
   });
 }
 
-const server = app.listen(config.port, () => {
-  console.log(
-    `Vulcan Ops Portal (Module 0) listening on http://localhost:${config.port} [env=${config.nodeEnv}]`
-  );
-});
+async function start() {
+  if (config.isDbConfigured()) {
+    try {
+      await runMigrations();
+    } catch (err) {
+      console.error(
+        'Auto-migration failed on startup (server will still start for /api/health diagnostics):',
+        err instanceof Error ? err.message : err
+      );
+    }
+  }
 
-const shutdown = async () => {
-  server.close(async () => {
-    await closePool();
-    process.exit(0);
+  const server = app.listen(config.port, () => {
+    console.log(
+      `Vulcan Ops Portal (Module 0) listening on http://localhost:${config.port} [env=${config.nodeEnv}]`
+    );
   });
-};
-process.on('SIGTERM', shutdown);
-process.on('SIGINT', shutdown);
+
+  const shutdown = async () => {
+    server.close(async () => {
+      await closePool();
+      process.exit(0);
+    });
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
+}
+
+start();
