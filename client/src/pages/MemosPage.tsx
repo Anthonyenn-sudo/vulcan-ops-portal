@@ -422,10 +422,11 @@ export function MemosPage() {
               setEntityId(entities[0]?.id ?? 1);
               setCreateOpen(true);
             }}
-            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full bg-[#064E3B] px-4 text-xs font-semibold text-white shadow-sm transition hover:bg-[#053d2b] active:scale-[0.98]"
+            aria-label="New Request"
+            className="inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-full bg-[#064E3B] text-xs font-semibold text-white shadow-sm transition hover:bg-[#053d2b] active:scale-[0.98] sm:h-auto sm:min-h-[38px] sm:w-auto sm:px-4"
           >
-            <Plus size={14} weight="bold" />
-            <span>New 3-Quote Request</span>
+            <Plus size={16} weight="bold" />
+            <span className="hidden sm:inline">New Request</span>
           </button>
         </div>
       </div>
@@ -770,7 +771,7 @@ export function MemosPage() {
               }}
               className="min-h-[38px] rounded-full bg-[#064E3B] px-4 text-xs font-semibold text-white hover:bg-[#053d2b]"
             >
-              + 3-Quote Request
+              + New Request
             </button>
             <button
               type="button"
