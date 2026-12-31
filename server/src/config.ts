@@ -8,12 +8,19 @@ dotenv.config();
 
 const isProd = process.env.NODE_ENV === 'production';
 
+// Public Google Identity Services Client ID (safe default — not a secret)
+const DEFAULT_GOOGLE_CLIENT_ID =
+  '105800083368-4b8ivht5nda692m29319ce0oim9afd4s.apps.googleusercontent.com';
+
 export const config = {
   nodeEnv: process.env.NODE_ENV ?? 'development',
   isProd,
   port: Number(process.env.PORT ?? 4000),
   appUrl: process.env.APP_URL ?? 'http://localhost:5173',
-  version: '0.1.0',
+  version: '0.2.0',
+  sessionCookieName: process.env.SESSION_COOKIE_NAME ?? 'vulcan_session',
+  sessionMaxAgeMs: 1000 * 60 * 60 * 24 * 7, // 7 days
+  googleClientId: process.env.GOOGLE_CLIENT_ID || DEFAULT_GOOGLE_CLIENT_ID,
   db: {
     host: process.env.DB_HOST ?? '',
     port: Number(process.env.DB_PORT ?? 3306),

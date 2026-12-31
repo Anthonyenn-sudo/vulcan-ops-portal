@@ -4,18 +4,62 @@
   --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
   --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+
+  /* Industrial-Editorial Light Tokens */
+  --color-canvas: #f6f5f2;
+  --color-surface: #ffffff;
+  --color-ink: #0b0f17;
+  --color-rule: #dad7cf;
+
+  /* Multi-Subsidiary Accents */
+  --color-vch: #1e3a8a;
+  --color-scl: #b45309;
+  --color-vnr: #0f766e;
+  --color-alp: #be123c;
 }
 
 @layer base {
   html,
   body {
     font-family: var(--font-sans);
-    background-color: #f6f5f2;
-    color: #0b0f17;
+    background-color: var(--color-canvas);
+    color: var(--color-ink);
     -webkit-font-smoothing: antialiased;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: var(--font-display);
   }
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+.safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Subtle architectural graph paper texture for the sign-in masthead */
+.editorial-grid {
+  background-image:
+    linear-gradient(to right, rgba(11, 15, 23, 0.045) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(11, 15, 23, 0.045) 1px, transparent 1px);
+  background-size: 32px 32px;
 }
