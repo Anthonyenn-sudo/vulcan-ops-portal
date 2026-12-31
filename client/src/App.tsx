@@ -2,7 +2,7 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { MotionConfig } from 'motion/react';
 import { AppProvider, useApp } from './context/AppContext';
 import { AppShell } from './components/AppShell';
-import { BrandMark } from './components/BrandMark';
+import { SplashLoader } from './components/SplashLoader';
 import { LoginPage } from './pages/LoginPage';
 import { HomePage } from './pages/HomePage';
 import { AdminPage } from './pages/AdminPage';
@@ -12,14 +12,7 @@ function AppRoutes() {
   const { user, loadingAuth } = useApp();
 
   if (loadingAuth) {
-    return (
-      <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-[#F6F5F2]">
-        <BrandMark size="lg" className="animate-pulse" />
-        <p className="font-[var(--font-mono)] text-[11px] uppercase tracking-[0.14em] text-stone-500">
-          Loading Vulcan Ops
-        </p>
-      </div>
-    );
+    return <SplashLoader />;
   }
 
   if (!user) {
