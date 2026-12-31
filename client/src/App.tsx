@@ -6,6 +6,7 @@ import { SplashLoader } from './components/SplashLoader';
 import { LoginPage } from './pages/LoginPage';
 import { HomePage } from './pages/HomePage';
 import { AdminPage } from './pages/AdminPage';
+import { MemosPage } from './pages/MemosPage';
 import { ModulePlaceholder } from './pages/ModulePlaceholder';
 
 function AppRoutes() {
@@ -24,16 +25,7 @@ function AppRoutes() {
       <Routes>
         <Route path="/" element={<HomePage />} />
         <Route path="/admin" element={<AdminPage />} />
-        <Route
-          path="/memos"
-          element={
-            <ModulePlaceholder
-              num="02"
-              title="3-Quote Procurement & Finance Memos"
-              description="Camera-ready vendor quote uploads, CEO/Director single sign-off, auto-drafted Finance Memos, GM lock with official branded PDF, and Finance payment closure."
-            />
-          }
-        />
+        <Route path="/memos" element={<MemosPage />} />
         <Route
           path="/leave"
           element={

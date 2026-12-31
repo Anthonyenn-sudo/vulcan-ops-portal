@@ -17,8 +17,8 @@ interface HealthStatus {
 const MODULES = [
   { num: '00', name: 'Foundation, MySQL & CI/CD', desc: 'GitHub → Hostinger live deploy & auto-migrations', state: 'LIVE', to: '/' },
   { num: '01', name: 'Identity, Shell & Auth', desc: 'Google Workspace allowlist, PWA shell & Admin console', state: 'LIVE', to: '/admin' },
-  { num: '02', name: '3-Quote Memos & Procurement', desc: 'Vendor quote uploads, CEO/Director sign-off & official PDF', state: 'NEXT', to: '/memos' },
-  { num: '03', name: 'Leave Management', desc: 'Unified balance, overlaps, 2-step approval & Calendar sync', state: 'PLANNED', to: '/leave' },
+  { num: '02', name: '3-Quote Memos & Procurement', desc: 'Vendor quote uploads, CEO/Director sign-off & official PDF', state: 'LIVE', to: '/memos' },
+  { num: '03', name: 'Leave Management', desc: 'Unified balance, overlaps, 2-step approval & Calendar sync', state: 'NEXT', to: '/leave' },
   { num: '04', name: 'Projects, Tasks & Digest', desc: 'Kanban, timeline, standalone quick tasks & 7:30 AM digest', state: 'PLANNED', to: '/tasks' },
   { num: '05', name: 'Company Hub & Learning', desc: 'Shared Drive SOPs & Read-Acknowledge tracking', state: 'PLANNED', to: '/hub' },
 ];

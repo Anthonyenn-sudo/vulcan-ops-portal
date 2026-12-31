@@ -33,3 +33,83 @@ export interface AllowedDomain {
   entity_code: EntityCode | null;
   active: boolean;
 }
+
+export type ProcurementStatus =
+  | 'PENDING_QUOTE_SELECTION'
+  | 'QUOTE_SELECTED'
+  | 'PENDING_GM_APPROVAL'
+  | 'RETURNED_FOR_EDIT'
+  | 'WITH_FINANCE'
+  | 'REJECTED'
+  | 'PAID_CLOSED';
+
+export interface VendorQuote {
+  id: number;
+  request_id: number;
+  vendor_name: string;
+  currency: 'GHS' | 'USD';
+  amount: number;
+  notes: string | null;
+  file_name: string | null;
+  mime_type: string | null;
+  storage_path: string | null;
+}
+
+export interface FinanceMemo {
+  id: number;
+  request_id: number;
+  ref_code: string;
+  beneficiary_name: string | null;
+  payment_details: string;
+  memo_body: string;
+  approved_amount: number | null;
+  currency: 'GHS' | 'USD' | null;
+  fx_rate_to_ghs: number | null;
+  gm_approver_name: string | null;
+  gm_approved_at: string | null;
+  gm_comment: string | null;
+  is_locked: boolean;
+  locked_pdf_path: string | null;
+  finance_paid_by_name: string | null;
+  finance_paid_at: string | null;
+  payment_reference: string | null;
+  receipt_file_name: string | null;
+}
+
+export interface AuditLog {
+  id: number;
+  module: string;
+  record_id: number;
+  actor_name: string;
+  action: string;
+  is_exec_override: number;
+  comment: string | null;
+  created_at: string;
+}
+
+export interface ProcurementRequest {
+  id: number;
+  entity_id: number | null;
+  entity_code: EntityCode | null;
+  entity_name: string | null;
+  accent_hex: string | null;
+  is_shared_split: boolean;
+  splits: { entity_id: number; code: EntityCode; name: string; percentage: number; accent_hex: string }[];
+  requester_id: number;
+  requester_name: string;
+  requester_title: string | null;
+  requester_avatar: string | null;
+  title: string;
+  justification: string | null;
+  sole_source_flag: boolean;
+  sole_source_reason: string | null;
+  status: ProcurementStatus;
+  selected_quote_id: number | null;
+  exec_approver_name: string | null;
+  exec_decided_at: string | null;
+  exec_comment: string | null;
+  created_at: string;
+  quotes: VendorQuote[];
+  memo: FinanceMemo | null;
+  audit: AuditLog[];
+}

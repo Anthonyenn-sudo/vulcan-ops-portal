@@ -7,11 +7,16 @@ export class ApiError extends Error {
 }
 
 export async function api<T = unknown>(path: string, options: RequestInit = {}): Promise<T> {
+  const isFormData = options.body instanceof FormData;
+  const headers: Record<string, string> = isFormData
+    ? {}
+    : { 'Content-Type': 'application/json' };
+
   const res = await fetch(path, {
     credentials: 'include',
     ...options,
     headers: {
-      'Content-Type': 'application/json',
+      ...headers,
       ...(options.headers as Record<string, string> | undefined),
     },
   });

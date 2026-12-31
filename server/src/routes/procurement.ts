@@ -1,0 +1,779 @@
+import { Router } from 'express';
+import multer from 'multer';
+import type mysql from 'mysql2/promise';
+import fs from 'node:fs';
+import path from 'node:path';
+import { z } from 'zod';
+import { config } from '../config.js';
+import { getPool } from '../db/pool.js';
+import { hasRole, requireAuth } from '../middleware/auth.js';
+import { generateFinanceMemoPdf } from '../services/pdf.js';
+
+export const procurementRouter = Router();
+
+const uploadDir = path.join(config.uploadDir, 'procurement');
+fs.mkdirSync(uploadDir, { recursive: true });
+
+const storage = multer.diskStorage({
+  destination: (_req, _file, cb) => {
+    fs.mkdirSync(uploadDir, { recursive: true });
+    cb(null, uploadDir);
+  },
+  filename: (_req, file, cb) => {
+    const safe = file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_');
+    cb(null, `${Date.now()}-${Math.round(Math.random() * 1e6)}-${safe}`);
+  },
+});
+
+const upload = multer({
+  storage,
+  limits: { fileSize: config.maxUploadBytes },
+});
+
+function nowSql(): string {
+  return new Date().toISOString().replace('T', ' ').slice(0, 19);
+}
+
+async function getFxRate(conn: mysql.Pool | mysql.PoolConnection): Promise<number> {
+  const [rows] = await conn.query<mysql.RowDataPacket[]>(
+    `SELECT setting_value FROM app_settings WHERE setting_key = 'usd_to_ghs_rate'`
+  );
+  const val = Number(rows[0]?.setting_value ?? 15.5);
+  return Number.isFinite(val) && val > 0 ? val : 15.5;
+}
+
+async function nextRefCode(
+  conn: mysql.PoolConnection,
+  entityCode: string
+): Promise<string> {
+  const year = new Date().getUTCFullYear();
+  const key = `${entityCode}-FM-${year}`;
+  const [rows] = await conn.query<mysql.RowDataPacket[]>(
+    `SELECT last_value FROM ref_counters WHERE counter_key = ? FOR UPDATE`,
+    [key]
+  );
+  let nextVal = 1;
+  if (rows.length === 0) {
+    await conn.execute(`INSERT INTO ref_counters (counter_key, last_value) VALUES (?, 1)`, [key]);
+  } else {
+    nextVal = Number(rows[0].last_value) + 1;
+    await conn.execute(`UPDATE ref_counters SET last_value = ? WHERE counter_key = ?`, [
+      nextVal,
+      key,
+    ]);
+  }
+  return `${key}-${String(nextVal).padStart(3, '0')}`;
+}
+
+async function loadFullRequest(id: number): Promise<Record<string, unknown> | null> {
+  const pool = getPool();
+  const [reqRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT pr.*,
+            e.code AS entity_code, e.name AS entity_name, e.accent_hex,
+            u.name AS requester_name, u.job_title AS requester_title, u.avatar_url AS requester_avatar,
+            ex.name AS exec_approver_name
+     FROM procurement_requests pr
+     LEFT JOIN entities e ON e.id = pr.entity_id
+     JOIN users u ON u.id = pr.requester_id
+     LEFT JOIN users ex ON ex.id = pr.exec_approver_id
+     WHERE pr.id = ?`,
+    [id]
+  );
+  const row = reqRows[0];
+  if (!row) return null;
+
+  const [quotes] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM vendor_quotes WHERE request_id = ? ORDER BY id ASC`,
+    [id]
+  );
+  const [splits] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT pes.entity_id, pes.percentage, e.code, e.name, e.accent_hex
+     FROM procurement_entity_splits pes
+     JOIN entities e ON e.id = pes.entity_id
+     WHERE pes.request_id = ?`,
+    [id]
+  );
+  const [memoRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT fm.*, gm.name AS gm_approver_name, fin.name AS finance_paid_by_name
+     FROM finance_memos fm
+     LEFT JOIN users gm ON gm.id = fm.gm_approver_id
+     LEFT JOIN users fin ON fin.id = fm.finance_paid_by
+     WHERE fm.request_id = ?`,
+    [id]
+  );
+  const [audit] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT l.*, u.name AS actor_name
+     FROM approval_audit_logs l
+     JOIN users u ON u.id = l.actor_id
+     WHERE l.module IN ('PROCUREMENT', 'FINANCE_MEMO') AND l.record_id = ?
+     ORDER BY l.id ASC`,
+    [id]
+  );
+
+  const memo = memoRows[0] ?? null;
+
+  return {
+    ...row,
+    is_shared_split: Boolean(row.is_shared_split),
+    sole_source_flag: Boolean(row.sole_source_flag),
+    quotes: quotes.map((q) => ({ ...q, amount: Number(q.amount) })),
+    splits: splits.map((s) => ({ ...s, percentage: Number(s.percentage) })),
+    memo: memo
+      ? {
+          ...memo,
+          is_locked: Boolean(memo.is_locked),
+          approved_amount: memo.approved_amount != null ? Number(memo.approved_amount) : null,
+          fx_rate_to_ghs: memo.fx_rate_to_ghs != null ? Number(memo.fx_rate_to_ghs) : null,
+        }
+      : null,
+    audit,
+  };
+}
+
+// GET /api/procurement — list + real live dashboard summary stats
+procurementRouter.get('/', requireAuth, async (req, res, next) => {
+  try {
+    const pool = getPool();
+    const entityFilter =
+      typeof req.query.entity === 'string' && req.query.entity !== 'ALL' ? req.query.entity : null;
+    const statusFilter =
+      typeof req.query.status === 'string' && req.query.status !== 'ALL' ? req.query.status : null;
+
+    const fxRate = await getFxRate(pool);
+    const [rows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT pr.id, e.code AS entity_code, pr.is_shared_split, pr.status
+       FROM procurement_requests pr
+       LEFT JOIN entities e ON e.id = pr.entity_id
+       ORDER BY pr.id DESC`
+    );
+
+    const allItems = (await Promise.all(rows.map((r) => loadFullRequest(Number(r.id))))).filter(
+      Boolean
+    ) as Record<string, unknown>[];
+
+    // Summary stats across filtered entity (before status filter)
+    const entityScoped = allItems.filter((it) => {
+      if (!entityFilter) return true;
+      return it.entity_code === entityFilter || Boolean(it.is_shared_split);
+    });
+
+    const stageCounts: Record<string, number> = {
+      PENDING_QUOTE_SELECTION: 0,
+      QUOTE_SELECTED: 0,
+      PENDING_GM_APPROVAL: 0,
+      RETURNED_FOR_EDIT: 0,
+      WITH_FINANCE: 0,
+      PAID_CLOSED: 0,
+      REJECTED: 0,
+    };
+    const byEntity: Record<string, { count: number; committedGhs: number }> = {
+      VCH: { count: 0, committedGhs: 0 },
+      SCL: { count: 0, committedGhs: 0 },
+      VNR: { count: 0, committedGhs: 0 },
+      ALP: { count: 0, committedGhs: 0 },
+    };
+
+    for (const it of allItems) {
+      const st = String(it.status);
+      if (stageCounts[st] !== undefined) stageCounts[st] += 1;
+      const code = it.entity_code ? String(it.entity_code) : null;
+      const memo = it.memo as Record<string, unknown> | null;
+      const amtGhs =
+        memo && memo.approved_amount != null
+          ? Number(memo.approved_amount) *
+            (memo.currency === 'USD' ? Number(memo.fx_rate_to_ghs || fxRate) : 1)
+          : 0;
+      const committed = st === 'WITH_FINANCE' || st === 'PAID_CLOSED';
+      if (code && byEntity[code]) {
+        byEntity[code].count += 1;
+        if (committed) byEntity[code].committedGhs += amtGhs;
+      } else if (Boolean(it.is_shared_split)) {
+        const splits = (it.splits as { code: string; percentage: number }[]) ?? [];
+        for (const sp of splits) {
+          if (byEntity[sp.code]) {
+            byEntity[sp.code].count += 1;
+            if (committed) byEntity[sp.code].committedGhs += amtGhs * (sp.percentage / 100);
+          }
+        }
+      }
+    }
+
+    const items = entityScoped.filter((it) => !statusFilter || it.status === statusFilter);
+
+    res.json({ items, fxRate, stageCounts, byEntity, totalCount: entityScoped.length });
+  } catch (err) {
+    next(err);
+  }
+});
+
+procurementRouter.get('/:id', requireAuth, async (req, res, next) => {
+  try {
+    const item = await loadFullRequest(Number(req.params.id));
+    if (!item) {
+      res.status(404).json({ error: 'Procurement request not found.' });
+      return;
+    }
+    res.json({ item });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const quoteSchema = z.object({
+  vendor_name: z.string().min(2),
+  currency: z.enum(['GHS', 'USD']).default('GHS'),
+  amount: z.coerce.number().positive(),
+  notes: z.string().optional(),
+});
+
+const createRequestSchema = z.object({
+  title: z.string().min(3).max(220),
+  justification: z.string().optional(),
+  entity_id: z.coerce.number().int().positive().nullable().optional(),
+  is_shared_split: z.boolean().default(false),
+  splits: z
+    .array(
+      z.object({
+        entity_id: z.coerce.number().int().positive(),
+        percentage: z.coerce.number().positive().max(100),
+      })
+    )
+    .optional(),
+  sole_source_flag: z.boolean().default(false),
+  sole_source_reason: z.string().optional(),
+  quotes: z.array(quoteSchema).min(1).max(5),
+});
+
+// Create new 3-quote request
+procurementRouter.post('/', requireAuth, upload.array('quoteFiles', 5), async (req, res, next) => {
+  try {
+    const raw = typeof req.body.payload === 'string' ? JSON.parse(req.body.payload) : req.body;
+    const parsed = createRequestSchema.safeParse(raw);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Please complete the required request and quote fields.' });
+      return;
+    }
+    const d = parsed.data;
+    if (!d.sole_source_flag && d.quotes.length < 3) {
+      res.status(400).json({
+        error: 'Attach 3 vendor quotes or enable Sole-Source with written justification.',
+      });
+      return;
+    }
+    if (d.sole_source_flag && (!d.sole_source_reason || d.sole_source_reason.trim().length < 8)) {
+      res.status(400).json({ error: 'Sole-source requests require a written justification.' });
+      return;
+    }
+    if (!d.is_shared_split && !d.entity_id) {
+      res.status(400).json({ error: 'Select a paying entity or enable Shared Group Split.' });
+      return;
+    }
+
+    const files = (req.files as Express.Multer.File[] | undefined) ?? [];
+    const pool = getPool();
+    const conn = await pool.getConnection();
+    let newId = 0;
+
+    try {
+      await conn.beginTransaction();
+      const now = nowSql();
+      const [r] = await conn.execute<mysql.ResultSetHeader>(
+        `INSERT INTO procurement_requests
+         (entity_id, is_shared_split, requester_id, title, justification, sole_source_flag, sole_source_reason, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING_QUOTE_SELECTION', ?, ?)`,
+        [
+          d.is_shared_split ? null : d.entity_id ?? null,
+          d.is_shared_split ? 1 : 0,
+          req.user!.id,
+          d.title.trim(),
+          d.justification?.trim() ?? null,
+          d.sole_source_flag ? 1 : 0,
+          d.sole_source_reason?.trim() ?? null,
+          now,
+          now,
+        ]
+      );
+      newId = r.insertId;
+
+      if (d.is_shared_split && d.splits?.length) {
+        for (const sp of d.splits) {
+          await conn.execute(
+            `INSERT INTO procurement_entity_splits (request_id, entity_id, percentage) VALUES (?, ?, ?)`,
+            [newId, sp.entity_id, sp.percentage]
+          );
+        }
+      }
+
+      for (let i = 0; i < d.quotes.length; i++) {
+        const q = d.quotes[i];
+        const f = files[i];
+        await conn.execute(
+          `INSERT INTO vendor_quotes (request_id, vendor_name, currency, amount, notes, file_name, mime_type, storage_path)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            newId,
+            q.vendor_name.trim(),
+            q.currency,
+            q.amount,
+            q.notes?.trim() ?? null,
+            f?.originalname ?? null,
+            f?.mimetype ?? null,
+            f ? path.join('procurement', f.filename) : null,
+          ]
+        );
+      }
+
+      await conn.execute(
+        `INSERT INTO approval_audit_logs (module, record_id, actor_id, action, is_exec_override, comment, created_at)
+         VALUES ('PROCUREMENT', ?, ?, ?, 0, ?, ?)`,
+        [
+          newId,
+          req.user!.id,
+          d.sole_source_flag ? 'SUBMITTED_SOLE_SOURCE' : 'SUBMITTED_FOR_QUOTE_SELECTION',
+          `${d.quotes.length} vendor quote(s) attached.`,
+          now,
+        ]
+      );
+
+      await conn.commit();
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+
+    res.status(201).json({ item: await loadFullRequest(newId) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// CEO or Director single sign-off quote selection (atomic guard)
+procurementRouter.post('/:id/select-quote', requireAuth, async (req, res, next) => {
+  try {
+    if (!hasRole(req.user!, 'SENIOR_MGMT')) {
+      res.status(403).json({
+        error: 'Only Senior Management (CEO or Director) can select the winning quote.',
+      });
+      return;
+    }
+    const id = Number(req.params.id);
+    const parsed = z
+      .object({ quote_id: z.number().int().positive(), comment: z.string().optional() })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Valid quote_id required.' });
+      return;
+    }
+
+    const conn = await getPool().getConnection();
+    try {
+      await conn.beginTransaction();
+      const [qRows] = await conn.query<mysql.RowDataPacket[]>(
+        `SELECT id, vendor_name, currency, amount FROM vendor_quotes WHERE id = ? AND request_id = ?`,
+        [parsed.data.quote_id, id]
+      );
+      const quote = qRows[0];
+      if (!quote) throw Object.assign(new Error('Quote not found on this request.'), { status: 404 });
+
+      const now = nowSql();
+      const [upd] = await conn.execute<mysql.ResultSetHeader>(
+        `UPDATE procurement_requests
+         SET status = 'QUOTE_SELECTED', selected_quote_id = ?, exec_approver_id = ?, exec_decided_at = ?, exec_comment = ?, updated_at = ?
+         WHERE id = ? AND status = 'PENDING_QUOTE_SELECTION'`,
+        [quote.id, req.user!.id, now, parsed.data.comment ?? null, now, id]
+      );
+      if (upd.affectedRows === 0) {
+        throw Object.assign(new Error('Already actioned by another approver.'), { status: 409 });
+      }
+
+      const [prRows] = await conn.query<mysql.RowDataPacket[]>(
+        `SELECT e.code AS entity_code, pr.is_shared_split, pr.title, pr.justification
+         FROM procurement_requests pr
+         LEFT JOIN entities e ON e.id = pr.entity_id
+         WHERE pr.id = ?`,
+        [id]
+      );
+      const pr = prRows[0];
+      const entityCode = pr?.is_shared_split ? 'GRP' : String(pr?.entity_code || 'VCH');
+      const refCode = await nextRefCode(conn, entityCode);
+      const fxRate = quote.currency === 'USD' ? await getFxRate(conn) : 1;
+
+      await conn.execute(
+        `INSERT INTO finance_memos (request_id, ref_code, beneficiary_name, payment_details, memo_body, approved_amount, currency, fx_rate_to_ghs)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          id,
+          refCode,
+          String(quote.vendor_name),
+          `Bank transfer / cheque payable to ${quote.vendor_name}. (Add account details before submitting to GM.)`,
+          `Following Senior Management selection of ${quote.vendor_name} (${quote.currency} ${Number(quote.amount).toLocaleString('en-US', { minimumFractionDigits: 2 })}) for "${pr?.title}", please review and approve payment processing. ${pr?.justification ?? ''}`.trim(),
+          Number(quote.amount),
+          String(quote.currency),
+          fxRate,
+        ]
+      );
+
+      await conn.execute(
+        `INSERT INTO approval_audit_logs (module, record_id, actor_id, action, is_exec_override, comment, created_at)
+         VALUES ('PROCUREMENT', ?, ?, 'QUOTE_SELECTED', 0, ?, ?)`,
+        [
+          id,
+          req.user!.id,
+          `Selected ${quote.vendor_name} (${quote.currency} ${quote.amount}). Drafted ${refCode}.`,
+          now,
+        ]
+      );
+
+      await conn.commit();
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+
+    res.json({ item: await loadFullRequest(id) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Exec: Request New Quotes
+procurementRouter.post('/:id/request-new-quotes', requireAuth, async (req, res, next) => {
+  try {
+    if (!hasRole(req.user!, 'SENIOR_MGMT')) {
+      res.status(403).json({ error: 'Only Senior Management can request new quotes.' });
+      return;
+    }
+    const id = Number(req.params.id);
+    const comment = String(req.body?.comment ?? '').trim();
+    if (comment.length < 4) {
+      res.status(400).json({ error: 'Provide a short reason for requesting new quotes.' });
+      return;
+    }
+    const pool = getPool();
+    const now = nowSql();
+    const [upd] = await pool.execute<mysql.ResultSetHeader>(
+      `UPDATE procurement_requests SET status = 'RETURNED_FOR_EDIT', exec_comment = ?, updated_at = ?
+       WHERE id = ? AND status = 'PENDING_QUOTE_SELECTION'`,
+      [comment, now, id]
+    );
+    if (upd.affectedRows === 0) {
+      res.status(409).json({ error: 'Request is no longer awaiting quote selection.' });
+      return;
+    }
+    await pool.execute(
+      `INSERT INTO approval_audit_logs (module, record_id, actor_id, action, is_exec_override, comment, created_at)
+       VALUES ('PROCUREMENT', ?, ?, 'REQUESTED_NEW_QUOTES', 0, ?, ?)`,
+      [id, req.user!.id, comment, now]
+    );
+    res.json({ item: await loadFullRequest(id) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Submit auto-drafted memo to GM
+procurementRouter.post('/:id/submit-memo', requireAuth, async (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    const parsed = z
+      .object({
+        payment_details: z.string().min(5),
+        memo_body: z.string().min(10),
+        beneficiary_name: z.string().min(2).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Payment details and memo narrative are required.' });
+      return;
+    }
+    const pool = getPool();
+    const now = nowSql();
+    const [prRows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT status FROM procurement_requests WHERE id = ?`,
+      [id]
+    );
+    if (!prRows[0] || !['QUOTE_SELECTED', 'RETURNED_FOR_EDIT'].includes(String(prRows[0].status))) {
+      res.status(409).json({ error: 'Memo cannot be submitted from its current stage.' });
+      return;
+    }
+    await pool.execute(
+      `UPDATE finance_memos SET payment_details = ?, memo_body = ?, beneficiary_name = COALESCE(?, beneficiary_name), updated_at = ?
+       WHERE request_id = ? AND is_locked = 0`,
+      [parsed.data.payment_details, parsed.data.memo_body, parsed.data.beneficiary_name ?? null, now, id]
+    );
+    await pool.execute(
+      `UPDATE procurement_requests SET status = 'PENDING_GM_APPROVAL', updated_at = ? WHERE id = ?`,
+      [now, id]
+    );
+    await pool.execute(
+      `INSERT INTO approval_audit_logs (module, record_id, actor_id, action, is_exec_override, comment, created_at)
+       VALUES ('FINANCE_MEMO', ?, ?, 'SUBMITTED_TO_GM', 0, 'Submitted Finance Memo draft for GM review.', ?)`,
+      [id, req.user!.id, now]
+    );
+    res.json({ item: await loadFullRequest(id) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GM decision (Approve locks memo + generates PDF) — Exec can step in with override flag
+procurementRouter.post('/:id/gm-decision', requireAuth, async (req, res, next) => {
+  try {
+    const isGm = hasRole(req.user!, 'GM');
+    const isExec = hasRole(req.user!, 'SENIOR_MGMT');
+    if (!isGm && !isExec) {
+      res.status(403).json({
+        error: 'Only General Manager (or Executive step-in override) can decide on Finance Memos.',
+      });
+      return;
+    }
+    const id = Number(req.params.id);
+    const parsed = z
+      .object({
+        decision: z.enum(['APPROVE', 'RETURN', 'REJECT']),
+        comment: z.string().optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Valid decision required.' });
+      return;
+    }
+    const { decision, comment } = parsed.data;
+    if (decision !== 'APPROVE' && (!comment || comment.trim().length < 4)) {
+      res.status(400).json({ error: 'A comment is required when returning or rejecting a memo.' });
+      return;
+    }
+
+    const pool = getPool();
+    const now = nowSql();
+    const isOverride = !isGm && isExec;
+
+    if (decision === 'APPROVE') {
+      const full = await loadFullRequest(id);
+      if (!full || full.status !== 'PENDING_GM_APPROVAL' || !full.memo) {
+        res.status(409).json({ error: 'Memo is not awaiting GM approval.' });
+        return;
+      }
+      const memoObj = full.memo as Record<string, unknown>;
+      const quotes = full.quotes as { id: number; vendor_name: string; currency: string; amount: number; notes?: string }[];
+      const splits = full.splits as { code: string; name: string; percentage: number }[];
+      const pdfResult = await generateFinanceMemoPdf({
+        refCode: String(memoObj.ref_code),
+        entityName: String(full.entity_name || 'Shared Group Split'),
+        entityCode: String(full.entity_code || 'GRP'),
+        accentHex: String(full.accent_hex || '#065F46'),
+        title: String(full.title),
+        requesterName: String(full.requester_name),
+        isSharedSplit: Boolean(full.is_shared_split),
+        splits,
+        soleSourceFlag: Boolean(full.sole_source_flag),
+        soleSourceReason: full.sole_source_reason ? String(full.sole_source_reason) : null,
+        quotes: quotes.map((q) => ({
+          ...q,
+          selected: q.id === Number(full.selected_quote_id),
+        })),
+        beneficiaryName: String(memoObj.beneficiary_name || ''),
+        approvedAmount: Number(memoObj.approved_amount || 0),
+        currency: String(memoObj.currency || 'GHS'),
+        fxRateToGhs: Number(memoObj.fx_rate_to_ghs || 1),
+        paymentDetails: String(memoObj.payment_details || ''),
+        memoBody: String(memoObj.memo_body || ''),
+        execApproverName: String(full.exec_approver_name || 'Senior Management'),
+        execDecidedAt: String(full.exec_decided_at || now),
+        gmApproverName: req.user!.name + (isOverride ? ' (Exec Override)' : ''),
+        gmApprovedAt: now,
+      });
+
+      await pool.execute(
+        `UPDATE procurement_requests SET status = 'WITH_FINANCE', updated_at = ?
+         WHERE id = ? AND status = 'PENDING_GM_APPROVAL'`,
+        [now, id]
+      );
+      await pool.execute(
+        `UPDATE finance_memos
+         SET gm_approver_id = ?, gm_approved_at = ?, gm_comment = ?, is_locked = 1, locked_pdf_path = ?, updated_at = ?
+         WHERE request_id = ?`,
+        [req.user!.id, now, comment ?? null, pdfResult.storagePath, now, id]
+      );
+      await pool.execute(
+        `INSERT INTO approval_audit_logs (module, record_id, actor_id, action, is_exec_override, comment, created_at)
+         VALUES ('FINANCE_MEMO', ?, ?, 'GM_APPROVED_AND_LOCKED', ?, ?, ?)`,
+        [id, req.user!.id, isOverride ? 1 : 0, `${pdfResult.fileName} locked for Finance.`, now]
+      );
+    } else {
+      const nextStatus = decision === 'RETURN' ? 'RETURNED_FOR_EDIT' : 'REJECTED';
+      await pool.execute(
+        `UPDATE procurement_requests SET status = ?, updated_at = ? WHERE id = ? AND status = 'PENDING_GM_APPROVAL'`,
+        [nextStatus, now, id]
+      );
+      await pool.execute(
+        `UPDATE finance_memos SET gm_comment = ?, updated_at = ? WHERE request_id = ?`,
+        [comment ?? null, now, id]
+      );
+      await pool.execute(
+        `INSERT INTO approval_audit_logs (module, record_id, actor_id, action, is_exec_override, comment, created_at)
+         VALUES ('FINANCE_MEMO', ?, ?, ?, ?, ?, ?)`,
+        [
+          id,
+          req.user!.id,
+          decision === 'RETURN' ? 'GM_RETURNED_FOR_EDIT' : 'GM_REJECTED',
+          isOverride ? 1 : 0,
+          comment ?? null,
+          now,
+        ]
+      );
+    }
+
+    res.json({ item: await loadFullRequest(id) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Stream Official Finance Memo PDF
+procurementRouter.get('/:id/pdf', requireAuth, async (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    const full = await loadFullRequest(id);
+    if (!full || !full.memo) {
+      res.status(404).json({ error: 'Finance Memo not found.' });
+      return;
+    }
+    const memoObj = full.memo as Record<string, unknown>;
+    const rel = memoObj.locked_pdf_path ? String(memoObj.locked_pdf_path) : null;
+    const abs = rel ? path.join(config.uploadDir, rel) : null;
+    if (abs && fs.existsSync(abs)) {
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `inline; filename="${memoObj.ref_code}.pdf"`);
+      fs.createReadStream(abs).pipe(res);
+      return;
+    }
+    const quotes = full.quotes as { id: number; vendor_name: string; currency: string; amount: number; notes?: string }[];
+    const splits = full.splits as { code: string; name: string; percentage: number }[];
+    const pdfResult = await generateFinanceMemoPdf({
+      refCode: String(memoObj.ref_code),
+      entityName: String(full.entity_name || 'Shared Group Split'),
+      entityCode: String(full.entity_code || 'GRP'),
+      accentHex: String(full.accent_hex || '#065F46'),
+      title: String(full.title),
+      requesterName: String(full.requester_name),
+      isSharedSplit: Boolean(full.is_shared_split),
+      splits,
+      soleSourceFlag: Boolean(full.sole_source_flag),
+      soleSourceReason: full.sole_source_reason ? String(full.sole_source_reason) : null,
+      quotes: quotes.map((q) => ({ ...q, selected: q.id === Number(full.selected_quote_id) })),
+      beneficiaryName: String(memoObj.beneficiary_name || ''),
+      approvedAmount: Number(memoObj.approved_amount || 0),
+      currency: String(memoObj.currency || 'GHS'),
+      fxRateToGhs: Number(memoObj.fx_rate_to_ghs || 1),
+      paymentDetails: String(memoObj.payment_details || ''),
+      memoBody: String(memoObj.memo_body || ''),
+      execApproverName: String(full.exec_approver_name || 'Senior Management'),
+      execDecidedAt: String(full.exec_decided_at || nowSql()),
+      gmApproverName: String(memoObj.gm_approver_name || 'Pending GM Approval'),
+      gmApprovedAt: String(memoObj.gm_approved_at || 'DRAFT'),
+    });
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="${pdfResult.fileName}"`);
+    res.send(Buffer.from(pdfResult.buffer));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Finance: Mark Paid & attach receipt
+procurementRouter.post('/:id/mark-paid', requireAuth, upload.single('receipt'), async (req, res, next) => {
+  try {
+    if (!hasRole(req.user!, 'FINANCE', 'SENIOR_MGMT')) {
+      res.status(403).json({ error: 'Only Finance Team can mark memos Paid.' });
+      return;
+    }
+    const id = Number(req.params.id);
+    const paymentRef = String(req.body?.payment_reference ?? '').trim() || `PAY-${Date.now()}`;
+    const file = req.file;
+    const now = nowSql();
+    const pool = getPool();
+
+    const [upd] = await pool.execute<mysql.ResultSetHeader>(
+      `UPDATE procurement_requests SET status = 'PAID_CLOSED', updated_at = ?
+       WHERE id = ? AND status = 'WITH_FINANCE'`,
+      [now, id]
+    );
+    if (upd.affectedRows === 0) {
+      res.status(409).json({ error: 'Memo is not in WITH_FINANCE status.' });
+      return;
+    }
+    await pool.execute(
+      `UPDATE finance_memos
+       SET finance_paid_by = ?, finance_paid_at = ?, payment_reference = ?, receipt_file_name = ?, receipt_storage_path = ?, updated_at = ?
+       WHERE request_id = ?`,
+      [
+        req.user!.id,
+        now,
+        paymentRef,
+        file?.originalname ?? null,
+        file ? path.join('procurement', file.filename) : null,
+        now,
+        id,
+      ]
+    );
+    await pool.execute(
+      `INSERT INTO approval_audit_logs (module, record_id, actor_id, action, is_exec_override, comment, created_at)
+       VALUES ('FINANCE_MEMO', ?, ?, 'MARKED_PAID_CLOSED', ?, ?, ?)`,
+      [
+        id,
+        req.user!.id,
+        !hasRole(req.user!, 'FINANCE') && hasRole(req.user!, 'SENIOR_MGMT') ? 1 : 0,
+        `Payment ref: ${paymentRef}`,
+        now,
+      ]
+    );
+    res.json({ item: await loadFullRequest(id) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Download quote scan or receipt file
+procurementRouter.get('/file/:kind/:id', requireAuth, async (req, res, next) => {
+  try {
+    const pool = getPool();
+    const kind = req.params.kind;
+    const targetId = Number(req.params.id);
+    let relPath: string | null = null;
+    let fileName = 'attachment';
+
+    if (kind === 'quote') {
+      const [rows] = await pool.query<mysql.RowDataPacket[]>(
+        `SELECT storage_path, file_name FROM vendor_quotes WHERE id = ?`,
+        [targetId]
+      );
+      relPath = rows[0]?.storage_path ? String(rows[0].storage_path) : null;
+      fileName = rows[0]?.file_name ? String(rows[0].file_name) : 'quote-scan';
+    } else if (kind === 'receipt') {
+      const [rows] = await pool.query<mysql.RowDataPacket[]>(
+        `SELECT receipt_storage_path, receipt_file_name FROM finance_memos WHERE request_id = ?`,
+        [targetId]
+      );
+      relPath = rows[0]?.receipt_storage_path ? String(rows[0].receipt_storage_path) : null;
+      fileName = rows[0]?.receipt_file_name ? String(rows[0].receipt_file_name) : 'receipt';
+    }
+
+    if (!relPath) {
+      res.status(404).json({ error: 'No uploaded file attached.' });
+      return;
+    }
+    const abs = path.join(config.uploadDir, relPath);
+    if (!fs.existsSync(abs)) {
+      res.status(404).json({ error: 'File missing on server disk.' });
+      return;
+    }
+    res.download(abs, fileName);
+  } catch (err) {
+    next(err);
+  }
+});

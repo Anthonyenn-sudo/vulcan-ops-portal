@@ -17,7 +17,11 @@ export const config = {
   isProd,
   port: Number(process.env.PORT ?? 4000),
   appUrl: process.env.APP_URL ?? 'http://localhost:5173',
-  version: '0.2.0',
+  version: '0.3.0',
+  uploadDir: path.resolve(
+    process.env.LOCAL_UPLOAD_DIR ?? path.resolve(__dirname, '../../data/uploads')
+  ),
+  maxUploadBytes: Number(process.env.MAX_UPLOAD_MB ?? 15) * 1024 * 1024,
   sessionCookieName: process.env.SESSION_COOKIE_NAME ?? 'vulcan_session',
   sessionMaxAgeMs: 1000 * 60 * 60 * 24 * 7, // 7 days
   googleClientId: process.env.GOOGLE_CLIENT_ID || DEFAULT_GOOGLE_CLIENT_ID,

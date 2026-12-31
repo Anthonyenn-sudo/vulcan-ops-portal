@@ -9,6 +9,7 @@ import { checkDbHealth, closePool, getPool } from './db/pool.js';
 import { runMigrations } from './db/migrate.js';
 import { authRouter } from './routes/auth.js';
 import { adminRouter } from './routes/admin.js';
+import { procurementRouter } from './routes/procurement.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -59,9 +60,10 @@ app.get('/api/entities', async (_req, res) => {
   }
 });
 
-// Module 01 Auth & Admin APIs
+// Module 01 & 02 APIs
 app.use('/api/auth', authRouter);
 app.use('/api/admin', adminRouter);
+app.use('/api/procurement', procurementRouter);
 
 // Serve compiled frontend in production
 const clientDist = path.resolve(__dirname, '../../client/dist');

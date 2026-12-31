@@ -1,0 +1,1228 @@
+import { useEffect, useState } from 'react';
+import { motion } from 'motion/react';
+import {
+  ArrowUpRight,
+  Camera,
+  Check,
+  CheckCircle,
+  DownloadSimple,
+  FilePdf,
+  LockSimple,
+  Plus,
+  Receipt,
+  WarningCircle,
+} from '@phosphor-icons/react';
+import { useApp } from '../context/AppContext';
+import { api } from '../lib/api';
+import {
+  cn,
+  compressImageIfNeeded,
+  formatMoney,
+  formatShortDate,
+  getInitials,
+  hasRole,
+  humanizeAction,
+} from '../lib/utils';
+import type { EntityCode, ProcurementRequest, ProcurementStatus } from '../types';
+import { ResponsiveSheet } from '../components/ResponsiveSheet';
+
+interface ProcurementPayload {
+  items: ProcurementRequest[];
+  fxRate: number;
+  stageCounts: Record<string, number>;
+  byEntity: Record<string, { count: number; committedGhs: number }>;
+  totalCount: number;
+}
+
+const STAGES: {
+  key: ProcurementStatus;
+  short: string;
+  barClass: string;
+  pillText: string;
+  colIndex: number;
+}[] = [
+  {
+    key: 'PENDING_QUOTE_SELECTION',
+    short: 'Quotes',
+    barClass: 'from-amber-400 to-amber-500 text-amber-950 shadow-amber-200/80',
+    pillText: 'Quotes',
+    colIndex: 0,
+  },
+  {
+    key: 'QUOTE_SELECTED',
+    short: 'Drafting',
+    barClass: 'from-sky-400 to-sky-500 text-white shadow-sky-200/80',
+    pillText: 'Drafting',
+    colIndex: 1,
+  },
+  {
+    key: 'PENDING_GM_APPROVAL',
+    short: 'GM Review',
+    barClass: 'from-indigo-400 to-violet-500 text-white shadow-indigo-200/80',
+    pillText: 'GM Review',
+    colIndex: 2,
+  },
+  {
+    key: 'WITH_FINANCE',
+    short: 'Finance',
+    barClass: 'from-violet-500 to-purple-500 text-white shadow-purple-200/80',
+    pillText: 'Finance',
+    colIndex: 3,
+  },
+  {
+    key: 'PAID_CLOSED',
+    short: 'Paid',
+    barClass: 'from-emerald-400 to-emerald-600 text-white shadow-emerald-200/80',
+    pillText: 'Paid',
+    colIndex: 4,
+  },
+];
+
+const STAGE_LABELS: Record<string, string> = {
+  PENDING_QUOTE_SELECTION: 'Awaiting Quotes',
+  QUOTE_SELECTED: 'Drafting Memo',
+  PENDING_GM_APPROVAL: 'GM Review',
+  RETURNED_FOR_EDIT: 'Returned',
+  WITH_FINANCE: 'With Finance',
+  PAID_CLOSED: 'Paid & Closed',
+  REJECTED: 'Rejected',
+};
+
+const ENTITY_LOGOS: Record<EntityCode, { name: string; logo: string; hex: string }> = {
+  VCH: { name: 'Vulcan Holdings', logo: '/logos/vulcan.webp', hex: '#1E3A8A' },
+  SCL: { name: 'Saahene Ltd', logo: '/logos/saahene.webp', hex: '#B45309' },
+  VNR: { name: 'VNR Ltd', logo: '/logos/vnr.png', hex: '#0F766E' },
+  ALP: { name: 'American Legacy', logo: '/logos/alp.webp', hex: '#BE123C' },
+};
+
+function getStageMeta(status: ProcurementStatus) {
+  const found = STAGES.find((s) => s.key === status);
+  if (found) return found;
+  if (status === 'RETURNED_FOR_EDIT') {
+    return {
+      key: status,
+      short: 'Returned',
+      barClass: 'from-orange-400 to-amber-500 text-white shadow-orange-200/80',
+      pillText: 'Returned',
+      colIndex: 1,
+    };
+  }
+  return {
+    key: status,
+    short: 'Closed',
+    barClass: 'from-rose-400 to-rose-500 text-white shadow-rose-200/80',
+    pillText: 'Rejected',
+    colIndex: 2,
+  };
+}
+
+export function MemosPage() {
+  const { user, entities, entityFilter, toast } = useApp();
+  const [data, setData] = useState<ProcurementPayload | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [statusFilter, setStatusFilter] = useState<string>('ALL');
+  const [selected, setSelected] = useState<ProcurementRequest | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  // Detail action states
+  const [execComment, setExecComment] = useState('');
+  const [gmComment, setGmComment] = useState('');
+  const [beneficiaryName, setBeneficiaryName] = useState('');
+  const [paymentDetails, setPaymentDetails] = useState('');
+  const [memoBody, setMemoBody] = useState('');
+  const [paymentRef, setPaymentRef] = useState('');
+  const [receiptFile, setReceiptFile] = useState<File | null>(null);
+
+  // Create form states
+  const [title, setTitle] = useState('');
+  const [justification, setJustification] = useState('');
+  const [entityId, setEntityId] = useState<number>(entities[0]?.id ?? 1);
+  const [isSharedSplit, setIsSharedSplit] = useState(false);
+  const [soleSource, setSoleSource] = useState(false);
+  const [soleReason, setSoleReason] = useState('');
+  const [quotes, setQuotes] = useState([
+    { vendor_name: '', currency: 'GHS' as 'GHS' | 'USD', amount: '', notes: '', file: null as File | null },
+    { vendor_name: '', currency: 'GHS' as 'GHS' | 'USD', amount: '', notes: '', file: null as File | null },
+    { vendor_name: '', currency: 'GHS' as 'GHS' | 'USD', amount: '', notes: '', file: null as File | null },
+  ]);
+
+  const isExec = hasRole(user?.roles, 'SENIOR_MGMT');
+  const isGm = hasRole(user?.roles, 'GM');
+  const isFinance = hasRole(user?.roles, 'FINANCE');
+
+  const load = async (silent = false) => {
+    if (!silent) setLoading(true);
+    try {
+      const res = await api<ProcurementPayload>(
+        `/api/procurement?entity=${entityFilter}&status=${statusFilter}`
+      );
+      setData(res);
+    } catch (err) {
+      toast('Could not load memos', err instanceof Error ? err.message : undefined, 'error');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [entityFilter, statusFilter]);
+
+  const openDetail = (item: ProcurementRequest) => {
+    setSelected(item);
+    setExecComment('');
+    setGmComment('');
+    setBeneficiaryName(item.memo?.beneficiary_name ?? '');
+    setPaymentDetails(item.memo?.payment_details ?? '');
+    setMemoBody(item.memo?.memo_body ?? '');
+    setPaymentRef('');
+    setReceiptFile(null);
+  };
+
+  const handleQuoteFile = async (idx: number, file: File | null) => {
+    if (!file) return;
+    const compressed = await compressImageIfNeeded(file);
+    setQuotes((prev) => prev.map((q, i) => (i === idx ? { ...q, file: compressed } : q)));
+  };
+
+  const handleCreate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const activeQuotes = soleSource ? quotes.slice(0, 1) : quotes;
+    if (activeQuotes.some((q) => !q.vendor_name.trim() || !Number(q.amount))) {
+      toast('Complete vendor quotes', 'Enter vendor name and amount for each quote.', 'error');
+      return;
+    }
+    setBusy(true);
+    try {
+      const fd = new FormData();
+      fd.append(
+        'payload',
+        JSON.stringify({
+          title: title.trim(),
+          justification: justification.trim() || undefined,
+          entity_id: isSharedSplit ? null : entityId || entities[0]?.id,
+          is_shared_split: isSharedSplit,
+          splits: isSharedSplit
+            ? entities.map((ent) => ({ entity_id: ent.id, percentage: 100 / entities.length }))
+            : undefined,
+          sole_source_flag: soleSource,
+          sole_source_reason: soleSource ? soleReason.trim() : undefined,
+          quotes: activeQuotes.map((q) => ({
+            vendor_name: q.vendor_name.trim(),
+            currency: q.currency,
+            amount: Number(q.amount),
+            notes: q.notes.trim() || undefined,
+          })),
+        })
+      );
+      activeQuotes.forEach((q) => {
+        if (q.file) fd.append('quoteFiles', q.file);
+      });
+      const res = await api<{ item: ProcurementRequest }>('/api/procurement', {
+        method: 'POST',
+        body: fd,
+      });
+      toast('Submitted for quote selection', 'CEO & Director can now review the quotes.');
+      setCreateOpen(false);
+      setTitle('');
+      setJustification('');
+      setSoleReason('');
+      setQuotes([
+        { vendor_name: '', currency: 'GHS', amount: '', notes: '', file: null },
+        { vendor_name: '', currency: 'GHS', amount: '', notes: '', file: null },
+        { vendor_name: '', currency: 'GHS', amount: '', notes: '', file: null },
+      ]);
+      await load(true);
+      openDetail(res.item);
+    } catch (err) {
+      toast('Submission failed', err instanceof Error ? err.message : undefined, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSelectQuote = async (quoteId: number) => {
+    if (!selected) return;
+    setBusy(true);
+    try {
+      const res = await api<{ item: ProcurementRequest }>(
+        `/api/procurement/${selected.id}/select-quote`,
+        { method: 'POST', body: JSON.stringify({ quote_id: quoteId, comment: execComment }) }
+      );
+      toast('Winning quote selected', `Drafted memo ${res.item.memo?.ref_code ?? ''}`);
+      openDetail(res.item);
+      await load(true);
+    } catch (err) {
+      toast('Action failed', err instanceof Error ? err.message : undefined, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRequestNewQuotes = async () => {
+    if (!selected) return;
+    setBusy(true);
+    try {
+      const res = await api<{ item: ProcurementRequest }>(
+        `/api/procurement/${selected.id}/request-new-quotes`,
+        { method: 'POST', body: JSON.stringify({ comment: execComment }) }
+      );
+      toast('Returned for new quotes');
+      openDetail(res.item);
+      await load(true);
+    } catch (err) {
+      toast('Failed', err instanceof Error ? err.message : undefined, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSubmitMemo = async () => {
+    if (!selected) return;
+    setBusy(true);
+    try {
+      const res = await api<{ item: ProcurementRequest }>(
+        `/api/procurement/${selected.id}/submit-memo`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            beneficiary_name: beneficiaryName,
+            payment_details: paymentDetails,
+            memo_body: memoBody,
+          }),
+        }
+      );
+      toast('Memo submitted to GM', 'Awaiting review and PDF lock.');
+      openDetail(res.item);
+      await load(true);
+    } catch (err) {
+      toast('Submit failed', err instanceof Error ? err.message : undefined, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleGmDecision = async (decision: 'APPROVE' | 'RETURN' | 'REJECT') => {
+    if (!selected) return;
+    setBusy(true);
+    try {
+      const res = await api<{ item: ProcurementRequest }>(
+        `/api/procurement/${selected.id}/gm-decision`,
+        { method: 'POST', body: JSON.stringify({ decision, comment: gmComment }) }
+      );
+      toast(
+        decision === 'APPROVE'
+          ? 'Approved & Official PDF locked'
+          : decision === 'RETURN'
+          ? 'Returned for edit'
+          : 'Memo rejected'
+      );
+      openDetail(res.item);
+      await load(true);
+    } catch (err) {
+      toast('Decision failed', err instanceof Error ? err.message : undefined, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleMarkPaid = async () => {
+    if (!selected) return;
+    setBusy(true);
+    try {
+      const fd = new FormData();
+      fd.append('payment_reference', paymentRef || `PAY-${Date.now()}`);
+      if (receiptFile) fd.append('receipt', await compressImageIfNeeded(receiptFile));
+      const res = await api<{ item: ProcurementRequest }>(
+        `/api/procurement/${selected.id}/mark-paid`,
+        { method: 'POST', body: fd }
+      );
+      toast('Marked Paid & Closed');
+      openDetail(res.item);
+      await load(true);
+    } catch (err) {
+      toast('Failed to close', err instanceof Error ? err.message : undefined, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const items = data?.items ?? [];
+  const priorityItems = items.filter((i) =>
+    ['PENDING_QUOTE_SELECTION', 'PENDING_GM_APPROVAL', 'WITH_FINANCE', 'QUOTE_SELECTED'].includes(
+      i.status
+    )
+  );
+  const filterTabs = [
+    { id: 'ALL', label: 'All Memos' },
+    { id: 'PENDING_QUOTE_SELECTION', label: 'Quotes' },
+    { id: 'QUOTE_SELECTED', label: 'Drafting' },
+    { id: 'PENDING_GM_APPROVAL', label: 'GM Review' },
+    { id: 'WITH_FINANCE', label: 'Finance' },
+    { id: 'PAID_CLOSED', label: 'Paid' },
+  ];
+
+  return (
+    <div className="rounded-[28px] bg-[#ECEEF2]/85 p-3 sm:p-5 space-y-4">
+      {/* Top Pill Toolbar (inspired layout) */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-full bg-white px-2.5 py-2 shadow-[0_6px_24px_-12px_rgba(15,23,42,0.12)] ring-1 ring-slate-200/70">
+        <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
+          {filterTabs.map((tab) => {
+            const active = statusFilter === tab.id;
+            const count =
+              tab.id === 'ALL'
+                ? data?.totalCount ?? 0
+                : data?.stageCounts[tab.id] ?? 0;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setStatusFilter(tab.id)}
+                className={cn(
+                  'relative flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold transition whitespace-nowrap',
+                  active
+                    ? 'bg-slate-100 text-slate-900 shadow-xs'
+                    : 'text-slate-500 hover:text-slate-900'
+                )}
+              >
+                <span>{tab.label}</span>
+                {count > 0 && (
+                  <span
+                    className={cn(
+                      'rounded-full px-1.5 py-0.5 text-[10px] font-bold tabular-nums',
+                      active ? 'bg-white text-slate-700' : 'bg-slate-100 text-slate-500'
+                    )}
+                  >
+                    {count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0 pr-1">
+          <div className="hidden items-center -space-x-1.5 sm:flex">
+            {(['VCH', 'SCL', 'VNR', 'ALP'] as EntityCode[]).map((code) => (
+              <span
+                key={code}
+                title={ENTITY_LOGOS[code].name}
+                className="flex h-7 w-7 items-center justify-center rounded-full text-[9px] font-bold text-white ring-2 ring-white"
+                style={{ backgroundColor: ENTITY_LOGOS[code].hex }}
+              >
+                {code.slice(0, 1)}
+              </span>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setEntityId(entities[0]?.id ?? 1);
+              setCreateOpen(true);
+            }}
+            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full bg-[#064E3B] px-4 text-xs font-semibold text-white shadow-sm transition hover:bg-[#053d2b] active:scale-[0.98]"
+          >
+            <Plus size={14} weight="bold" />
+            <span>New 3-Quote Request</span>
+          </button>
+        </div>
+      </div>
+
+      {/* HERO WIDE CARD — Procurement Pipeline Tracker (inspired timeline matrix) */}
+      <section className="rounded-[24px] bg-white p-5 shadow-[0_10px_30px_-16px_rgba(15,23,42,0.14)] ring-1 ring-slate-200/70 sm:p-6">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 className="font-[var(--font-display)] text-2xl font-bold tracking-tight text-slate-900 sm:text-[26px]">
+              Procurement Pipeline
+            </h1>
+            <p className="mt-0.5 text-xs text-slate-500">
+              Live 3-quote approvals & Finance Memos across all subsidiaries.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="rounded-full bg-slate-100 px-3 py-1.5 font-[var(--font-mono)] text-[11px] font-medium text-slate-600 tabular-nums">
+              1 USD = {(data?.fxRate ?? 15.5).toFixed(2)} GHS
+            </span>
+            {statusFilter !== 'ALL' && (
+              <button
+                type="button"
+                onClick={() => setStatusFilter('ALL')}
+                className="inline-flex items-center gap-1 rounded-full border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                View all <ArrowUpRight size={13} />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Desktop Stage Column Matrix */}
+        <div className="mt-5 hidden md:block">
+          <div className="grid grid-cols-12 items-center gap-2 pb-2.5 text-[11px] font-semibold text-slate-400">
+            <div className="col-span-4 pl-1">Request & Requester</div>
+            <div className="col-span-8 grid grid-cols-5 gap-2 text-center">
+              {STAGES.map((st) => (
+                <div key={st.key} className="rounded-lg bg-slate-50 py-1.5 text-slate-600">
+                  {st.short}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {loading && items.length === 0 ? (
+            <div className="space-y-3 py-6">
+              <div className="h-12 animate-pulse rounded-2xl bg-slate-100" />
+              <div className="h-12 animate-pulse rounded-2xl bg-slate-100" />
+            </div>
+          ) : items.length === 0 ? (
+            <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-slate-50/50 py-12 text-center">
+              <Receipt size={32} weight="duotone" className="text-slate-300" />
+              <p className="mt-2 font-[var(--font-display)] text-sm font-bold text-slate-700">
+                No procurement requests yet
+              </p>
+              <p className="mt-0.5 text-xs text-slate-500">
+                Submit your first 3-quote request to light up the pipeline.
+              </p>
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-100">
+              {items.map((item) => {
+                const stMeta = getStageMeta(item.status);
+                const selectedQuote = item.quotes.find((q) => q.id === item.selected_quote_id);
+                const amountText = selectedQuote
+                  ? formatMoney(selectedQuote.currency, selectedQuote.amount)
+                  : item.quotes[0]
+                  ? formatMoney(item.quotes[0].currency, item.quotes[0].amount)
+                  : '—';
+                const accent = item.accent_hex || '#065F46';
+
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => openDetail(item)}
+                    className="grid w-full grid-cols-12 items-center gap-2 py-3 text-left transition hover:bg-slate-50/80 rounded-xl px-1"
+                  >
+                    <div className="col-span-4 flex items-center gap-3 min-w-0 pr-2">
+                      {item.requester_avatar ? (
+                        <img
+                          src={item.requester_avatar}
+                          alt={item.requester_name}
+                          className="h-9 w-9 shrink-0 rounded-full object-cover ring-2 ring-white shadow-xs"
+                        />
+                      ) : (
+                        <span
+                          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full font-[var(--font-display)] text-xs font-bold text-white shadow-xs"
+                          style={{ backgroundColor: accent }}
+                        >
+                          {getInitials(item.requester_name)}
+                        </span>
+                      )}
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-bold text-slate-900">{item.title}</p>
+                        <p className="truncate text-[11px] text-slate-500">
+                          {item.requester_name} ·{' '}
+                          <span className="font-[var(--font-mono)] font-semibold">
+                            {item.memo?.ref_code ?? (item.is_shared_split ? 'GRP' : item.entity_code)}
+                          </span>
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="col-span-8 grid grid-cols-5 gap-2">
+                      {STAGES.map((cell, cIdx) => {
+                        const isActive = cIdx === stMeta.colIndex;
+                        const isDone = cIdx < stMeta.colIndex || item.status === 'PAID_CLOSED';
+                        if (isActive) {
+                          return (
+                            <motion.div
+                              key={cell.key}
+                              whileHover={{ scale: 1.03 }}
+                              className={cn(
+                                'col-span-1 flex h-10 items-center justify-between gap-1 rounded-xl bg-gradient-to-r px-2.5 shadow-md',
+                                stMeta.barClass
+                              )}
+                            >
+                              <span className="truncate text-[10px] font-bold">{stMeta.pillText}</span>
+                              <span className="hidden xl:inline rounded-full bg-white/90 px-1.5 py-0.5 text-[9px] font-bold text-slate-800 tabular-nums">
+                                {amountText.replace('.00', '').replace('GHS ', '₵').replace('USD ', '$')}
+                              </span>
+                            </motion.div>
+                          );
+                        }
+                        if (isDone) {
+                          return (
+                            <div
+                              key={cell.key}
+                              className="flex h-10 items-center justify-center rounded-xl bg-emerald-50 text-emerald-600"
+                            >
+                              <Check size={14} weight="bold" />
+                            </div>
+                          );
+                        }
+                        return (
+                          <div
+                            key={cell.key}
+                            className="h-10 rounded-xl border border-slate-100 hatched-cell"
+                          />
+                        );
+                      })}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Mobile Card Stack */}
+        <div className="mt-4 space-y-2.5 md:hidden">
+          {items.length === 0 ? (
+            <p className="rounded-2xl border border-dashed border-slate-200 py-8 text-center text-xs text-slate-500">
+              No procurement requests yet.
+            </p>
+          ) : (
+            items.map((item) => {
+              const stMeta = getStageMeta(item.status);
+              const q = item.quotes.find((x) => x.id === item.selected_quote_id) ?? item.quotes[0];
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => openDetail(item)}
+                  className="w-full rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3.5 text-left active:scale-[0.98]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-[var(--font-mono)] text-[10px] font-bold text-slate-500">
+                      {item.memo?.ref_code ?? (item.is_shared_split ? 'GRP' : item.entity_code)}
+                    </span>
+                    <span
+                      className={cn(
+                        'rounded-full bg-gradient-to-r px-2.5 py-0.5 text-[10px] font-bold shadow-xs',
+                        stMeta.barClass
+                      )}
+                    >
+                      {stMeta.pillText}
+                    </span>
+                  </div>
+                  <p className="mt-1.5 text-sm font-bold text-slate-900">{item.title}</p>
+                  <div className="mt-2 flex items-center justify-between text-xs text-slate-500">
+                    <span>{item.requester_name}</span>
+                    <span className="font-bold text-slate-900 tabular-nums">
+                      {q ? formatMoney(q.currency, q.amount) : '—'}
+                    </span>
+                  </div>
+                </button>
+              );
+            })
+          )}
+        </div>
+      </section>
+
+      {/* 3-COLUMN BENTO ROW (inspired by Future Events / Onboarding / Welcome Assistant) */}
+      <div className="grid gap-4 lg:grid-cols-3">
+        {/* Card 1: Priority Approvals (Yellow Spotlight + Stacked Items) */}
+        <section className="rounded-[24px] bg-white p-5 shadow-[0_10px_30px_-16px_rgba(15,23,42,0.14)] ring-1 ring-slate-200/70">
+          <div className="flex items-center justify-between">
+            <h2 className="font-[var(--font-display)] text-lg font-bold text-slate-900">
+              Pending Actions
+            </h2>
+            <button
+              type="button"
+              onClick={() => setStatusFilter('PENDING_QUOTE_SELECTION')}
+              className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-3 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-200"
+            >
+              View all <ArrowUpRight size={12} />
+            </button>
+          </div>
+
+          <div className="mt-4 space-y-2.5">
+            {priorityItems.length === 0 ? (
+              <div className="rounded-2xl bg-slate-50 p-6 text-center text-xs text-slate-500">
+                <CheckCircle size={26} weight="duotone" className="mx-auto text-emerald-500" />
+                <p className="mt-1.5 font-semibold text-slate-700">Queue is clear</p>
+                <p>No approvals waiting right now.</p>
+              </div>
+            ) : (
+              priorityItems.slice(0, 3).map((item, i) => {
+                const q = item.quotes.find((x) => x.id === item.selected_quote_id) ?? item.quotes[0];
+                const spotlight = i === 0;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => openDetail(item)}
+                    className={cn(
+                      'w-full rounded-2xl p-4 text-left transition active:scale-[0.98]',
+                      spotlight
+                        ? 'bg-[#FDE047] text-slate-900 shadow-sm hover:bg-[#FACC15]'
+                        : 'bg-slate-50 text-slate-900 hover:bg-slate-100'
+                    )}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <p className="text-sm font-bold leading-snug line-clamp-1">{item.title}</p>
+                      <span
+                        className={cn(
+                          'shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold',
+                          spotlight ? 'bg-white/90 text-slate-900' : 'bg-white text-slate-600'
+                        )}
+                      >
+                        {STAGE_LABELS[item.status] ?? item.status}
+                      </span>
+                    </div>
+                    <p className={cn('mt-1 text-xs', spotlight ? 'text-slate-800/80' : 'text-slate-500')}>
+                      {item.requester_name} · {item.quotes.length} quote(s)
+                    </p>
+                    <div className="mt-3 flex items-center gap-2">
+                      <span
+                        className={cn(
+                          'rounded-full px-2.5 py-1 text-[10px] font-bold tabular-nums',
+                          spotlight ? 'bg-white/80 text-slate-900' : 'bg-white text-slate-700'
+                        )}
+                      >
+                        {q ? formatMoney(q.currency, q.amount) : '—'}
+                      </span>
+                      <span
+                        className={cn(
+                          'rounded-full px-2.5 py-1 text-[10px] font-medium tabular-nums',
+                          spotlight ? 'bg-white/60 text-slate-800' : 'bg-white text-slate-500'
+                        )}
+                      >
+                        {formatShortDate(item.created_at)}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </section>
+
+        {/* Card 2: Entity Spend 2x2 Grid (with real company logos!) */}
+        <section className="rounded-[24px] bg-white p-5 shadow-[0_10px_30px_-16px_rgba(15,23,42,0.14)] ring-1 ring-slate-200/70">
+          <div className="flex items-center justify-between">
+            <h2 className="font-[var(--font-display)] text-lg font-bold text-slate-900">
+              By Subsidiary
+            </h2>
+            <span className="rounded-full bg-slate-100 px-3 py-1 font-[var(--font-mono)] text-[10px] font-semibold text-slate-600">
+              GHS Norm.
+            </span>
+          </div>
+
+          <div className="mt-4 grid grid-cols-2 gap-3">
+            {(['VCH', 'SCL', 'VNR', 'ALP'] as EntityCode[]).map((code) => {
+              const meta = ENTITY_LOGOS[code];
+              const stat = data?.byEntity[code] ?? { count: 0, committedGhs: 0 };
+              return (
+                <div
+                  key={code}
+                  className="flex flex-col items-center rounded-2xl bg-slate-50 p-4 text-center ring-1 ring-slate-100"
+                >
+                  <div className="flex h-11 w-full items-center justify-center rounded-xl bg-white px-2.5 shadow-xs">
+                    <img
+                      src={meta.logo}
+                      alt={meta.name}
+                      className="max-h-7 w-full object-contain"
+                    />
+                  </div>
+                  <p className="mt-2.5 text-xs font-bold text-slate-900">{code}</p>
+                  <p className="text-[10px] text-slate-500 tabular-nums">
+                    {stat.count} request{stat.count === 1 ? '' : 's'}
+                  </p>
+                  <span className="mt-2 rounded-full bg-white px-2.5 py-1 text-[10px] font-bold text-slate-800 ring-1 ring-slate-200/80 tabular-nums">
+                    ₵{stat.committedGhs.toLocaleString('en-US', { maximumFractionDigits: 0 })}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* Card 3: Welcome & Quick Actions Orb Card (inspired serene panel) */}
+        <section className="flex flex-col items-center justify-between rounded-[24px] bg-white p-6 text-center shadow-[0_10px_30px_-16px_rgba(15,23,42,0.14)] ring-1 ring-slate-200/70">
+          <div className="flex flex-1 flex-col items-center justify-center py-2">
+            {/* Soft Luminous Orb */}
+            <motion.div
+              animate={{ y: [0, -5, 0], scale: [1, 1.03, 1] }}
+              transition={{ duration: 4, repeat: Infinity, ease: 'easeInOut' }}
+              className="h-20 w-20 rounded-full shadow-[0_16px_36px_-8px_rgba(16,185,129,0.5)]"
+              style={{
+                background:
+                  'radial-gradient(circle at 32% 28%, #a7f3d0 0%, #34d399 42%, #059669 78%, #064e3b 100%)',
+              }}
+            />
+
+            <h2 className="mt-5 font-[var(--font-display)] text-lg font-bold text-slate-900">
+              Welcome, {user?.name.split(' ')[0]}
+            </h2>
+            <p className="mt-1 text-xs text-slate-500">
+              What procurement action do you need today?
+            </p>
+          </div>
+
+          <div className="mt-4 flex w-full flex-wrap justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setEntityId(entities[0]?.id ?? 1);
+                setCreateOpen(true);
+              }}
+              className="min-h-[38px] rounded-full bg-[#064E3B] px-4 text-xs font-semibold text-white hover:bg-[#053d2b]"
+            >
+              + 3-Quote Request
+            </button>
+            <button
+              type="button"
+              onClick={() => setStatusFilter('PENDING_GM_APPROVAL')}
+              className="min-h-[38px] rounded-full bg-slate-100 px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-200"
+            >
+              GM Queue ({data?.stageCounts.PENDING_GM_APPROVAL ?? 0})
+            </button>
+            <button
+              type="button"
+              onClick={() => setStatusFilter('PAID_CLOSED')}
+              className="min-h-[38px] rounded-full bg-slate-100 px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-200"
+            >
+              Paid ({data?.stageCounts.PAID_CLOSED ?? 0})
+            </button>
+          </div>
+        </section>
+      </div>
+
+      {/* DETAIL / APPROVAL SHEET */}
+      <ResponsiveSheet
+        open={Boolean(selected)}
+        onOpenChange={(v) => !v && setSelected(null)}
+        title={selected?.title ?? 'Procurement Request'}
+        subtitle={
+          selected?.memo?.ref_code
+            ? `Ref: ${selected.memo.ref_code}`
+            : `Submitted by ${selected?.requester_name ?? ''}`
+        }
+        wide
+      >
+        {selected && (
+          <div className="space-y-6">
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className="rounded-full px-3 py-1 font-[var(--font-mono)] text-[11px] font-bold text-white"
+                style={{ backgroundColor: selected.accent_hex || '#064E3B' }}
+              >
+                {selected.is_shared_split ? 'SHARED SPLIT' : selected.entity_code}
+              </span>
+              <span className="rounded-full bg-slate-100 px-3 py-1 text-[11px] font-bold text-slate-800">
+                {STAGE_LABELS[selected.status] ?? selected.status}
+              </span>
+              {selected.memo?.is_locked && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-white">
+                  <LockSimple size={12} weight="fill" /> Locked
+                </span>
+              )}
+              {selected.memo && (
+                <a
+                  href={`/api/procurement/${selected.id}/pdf`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="ml-auto inline-flex min-h-[38px] items-center gap-1.5 rounded-full border border-slate-200 bg-white px-3.5 text-xs font-semibold text-[#064E3B] hover:bg-emerald-50"
+                >
+                  <FilePdf size={16} weight="duotone" /> Official PDF <DownloadSimple size={13} />
+                </a>
+              )}
+            </div>
+
+            {selected.sole_source_flag && (
+              <div className="flex gap-2.5 rounded-2xl bg-amber-50 p-3.5 text-xs text-amber-950 ring-1 ring-amber-200">
+                <WarningCircle size={18} weight="fill" className="shrink-0 text-amber-600" />
+                <div>
+                  <p className="font-bold">Sole-Source Justification</p>
+                  <p className="mt-0.5">{selected.sole_source_reason}</p>
+                </div>
+              </div>
+            )}
+
+            {/* Quotes Comparison */}
+            <div>
+              <p className="font-[var(--font-mono)] text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                Vendor Quotes ({selected.quotes.length})
+              </p>
+              <div className="mt-2.5 flex gap-3 overflow-x-auto pb-2 md:grid md:grid-cols-3 md:overflow-visible">
+                {selected.quotes.map((q) => {
+                  const isWinner = q.id === selected.selected_quote_id;
+                  return (
+                    <div
+                      key={q.id}
+                      className={cn(
+                        'min-w-[230px] shrink-0 rounded-2xl border p-4 md:min-w-0',
+                        isWinner
+                          ? 'border-emerald-400 bg-emerald-50/50 ring-2 ring-emerald-200'
+                          : 'border-slate-200 bg-slate-50/40'
+                      )}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <p className="text-sm font-bold text-slate-900">{q.vendor_name}</p>
+                        {isWinner && (
+                          <span className="inline-flex items-center gap-0.5 rounded-full bg-emerald-600 px-2 py-0.5 text-[10px] font-bold text-white">
+                            <Check size={11} weight="bold" /> Winner
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-2 font-[var(--font-display)] text-lg font-extrabold tabular-nums text-slate-900">
+                        {formatMoney(q.currency, q.amount)}
+                      </p>
+                      {q.notes && <p className="mt-1 text-xs text-slate-500">{q.notes}</p>}
+                      {q.storage_path && (
+                        <a
+                          href={`/api/procurement/file/quote/${q.id}`}
+                          className="mt-2 inline-flex items-center gap-1 text-[11px] font-semibold text-[#064E3B] hover:underline"
+                        >
+                          <DownloadSimple size={13} /> {q.file_name || 'Download scan'}
+                        </a>
+                      )}
+                      {selected.status === 'PENDING_QUOTE_SELECTION' && isExec && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleSelectQuote(q.id)}
+                          className="mt-3 min-h-[42px] w-full rounded-full bg-[#064E3B] text-xs font-semibold text-white hover:bg-[#053d2b]"
+                        >
+                          Select Quote
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {selected.status === 'PENDING_QUOTE_SELECTION' && isExec && (
+                <div className="mt-3 flex flex-wrap gap-2 rounded-2xl bg-slate-50 p-3">
+                  <input
+                    value={execComment}
+                    onChange={(e) => setExecComment(e.target.value)}
+                    placeholder="Comment (required to request new quotes)..."
+                    className="min-h-[40px] flex-1 rounded-full border border-slate-200 bg-white px-4 text-xs outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={busy || execComment.trim().length < 4}
+                    onClick={handleRequestNewQuotes}
+                    className="min-h-[40px] rounded-full border border-rose-200 bg-white px-4 text-xs font-semibold text-rose-700 disabled:opacity-50"
+                  >
+                    Request New Quotes
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Finance Memo Stage */}
+            {selected.memo && (
+              <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-[var(--font-display)] text-sm font-bold">
+                    Finance Memo ({selected.memo.ref_code})
+                  </h3>
+                  <span className="font-[var(--font-display)] text-sm font-extrabold tabular-nums">
+                    {formatMoney(selected.memo.currency, selected.memo.approved_amount)}
+                  </span>
+                </div>
+
+                {selected.status === 'QUOTE_SELECTED' || selected.status === 'RETURNED_FOR_EDIT' ? (
+                  <div className="space-y-3">
+                    <input
+                      value={beneficiaryName}
+                      onChange={(e) => setBeneficiaryName(e.target.value)}
+                      placeholder="Beneficiary / Payee"
+                      className="min-h-[44px] w-full rounded-xl border border-slate-300 bg-white px-3 text-sm"
+                    />
+                    <textarea
+                      rows={2}
+                      value={paymentDetails}
+                      onChange={(e) => setPaymentDetails(e.target.value)}
+                      placeholder="Bank name, account number, payment terms..."
+                      className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+                    />
+                    <textarea
+                      rows={3}
+                      value={memoBody}
+                      onChange={(e) => setMemoBody(e.target.value)}
+                      placeholder="Memo narrative..."
+                      className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+                    />
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={handleSubmitMemo}
+                      className="min-h-[48px] w-full rounded-full bg-[#064E3B] text-sm font-semibold text-white"
+                    >
+                      Submit Memo to General Manager
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-1.5 text-xs text-slate-700">
+                    <p><span className="font-bold">Beneficiary:</span> {selected.memo.beneficiary_name}</p>
+                    <p><span className="font-bold">Payment:</span> {selected.memo.payment_details}</p>
+                    <p className="leading-relaxed"><span className="font-bold">Narrative:</span> {selected.memo.memo_body}</p>
+                  </div>
+                )}
+
+                {selected.status === 'PENDING_GM_APPROVAL' && (isGm || isExec) && (
+                  <div className="border-t border-slate-200 pt-3 space-y-2.5">
+                    <input
+                      value={gmComment}
+                      onChange={(e) => setGmComment(e.target.value)}
+                      placeholder="Comment (required to return or reject)..."
+                      className="min-h-[42px] w-full rounded-full border border-slate-300 bg-white px-4 text-xs"
+                    />
+                    <div className="grid grid-cols-3 gap-2">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleGmDecision('APPROVE')}
+                        className="min-h-[44px] rounded-full bg-emerald-600 text-xs font-semibold text-white hover:bg-emerald-700"
+                      >
+                        Approve & Lock PDF
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy || gmComment.trim().length < 4}
+                        onClick={() => handleGmDecision('RETURN')}
+                        className="min-h-[44px] rounded-full border border-amber-300 bg-white text-xs font-semibold text-amber-800 disabled:opacity-50"
+                      >
+                        Return
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy || gmComment.trim().length < 4}
+                        onClick={() => handleGmDecision('REJECT')}
+                        className="min-h-[44px] rounded-full border border-rose-300 bg-white text-xs font-semibold text-rose-700 disabled:opacity-50"
+                      >
+                        Reject
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {selected.status === 'WITH_FINANCE' && (isFinance || isExec) && (
+                  <div className="border-t border-slate-200 pt-3 space-y-2.5">
+                    <input
+                      value={paymentRef}
+                      onChange={(e) => setPaymentRef(e.target.value)}
+                      placeholder="Payment voucher / bank reference"
+                      className="min-h-[42px] w-full rounded-full border border-slate-300 bg-white px-4 text-xs"
+                    />
+                    <label className="flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-full border border-dashed border-slate-300 bg-white px-4 text-xs font-medium text-slate-600">
+                      <Camera size={16} />
+                      <span>{receiptFile ? receiptFile.name : 'Attach Payment Receipt'}</span>
+                      <input
+                        type="file"
+                        accept="image/*,application/pdf"
+                        className="hidden"
+                        onChange={(e) => setReceiptFile(e.target.files?.[0] ?? null)}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={handleMarkPaid}
+                      className="min-h-[48px] w-full rounded-full bg-emerald-700 text-sm font-semibold text-white"
+                    >
+                      Mark Paid & Closed
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Audit Trail */}
+            <div>
+              <p className="font-[var(--font-mono)] text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                Audit Trail
+              </p>
+              <div className="mt-2 space-y-2">
+                {selected.audit.map((a) => (
+                  <div key={a.id} className="rounded-xl bg-slate-50 px-3.5 py-2.5 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-slate-900">
+                        {a.actor_name}{' '}
+                        <span className="font-normal text-slate-600">{humanizeAction(a.action)}</span>
+                        {a.is_exec_override ? (
+                          <span className="ml-1.5 rounded bg-rose-100 px-1.5 py-0.5 text-[9px] font-bold text-rose-700">
+                            OVERRIDE
+                          </span>
+                        ) : null}
+                      </span>
+                      <span className="text-[10px] text-slate-400 tabular-nums">
+                        {formatShortDate(a.created_at)}
+                      </span>
+                    </div>
+                    {a.comment && <p className="mt-0.5 text-slate-500">{a.comment}</p>}
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+      </ResponsiveSheet>
+
+      {/* NEW 3-QUOTE REQUEST SHEET */}
+      <ResponsiveSheet
+        open={createOpen}
+        onOpenChange={setCreateOpen}
+        title="New 3-Quote Procurement Request"
+        subtitle="Camera scans auto-compress before upload"
+        wide
+      >
+        <form onSubmit={handleCreate} className="space-y-4">
+          <input
+            required
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder="Request title (e.g. Safety Helmets & Harnesses)"
+            className="min-h-[48px] w-full rounded-xl border border-slate-300 px-3.5 text-sm outline-none focus:border-[#064E3B]"
+          />
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <select
+              disabled={isSharedSplit}
+              value={entityId}
+              onChange={(e) => setEntityId(Number(e.target.value))}
+              className="min-h-[48px] rounded-xl border border-slate-300 bg-white px-3 text-sm disabled:opacity-50"
+            >
+              {entities.map((ent) => (
+                <option key={ent.id} value={ent.id}>
+                  {ent.code} — {ent.name}
+                </option>
+              ))}
+            </select>
+            <label className="flex cursor-pointer items-center gap-2.5 rounded-xl bg-slate-50 px-3.5 py-2 text-xs ring-1 ring-slate-200">
+              <input
+                type="checkbox"
+                checked={isSharedSplit}
+                onChange={(e) => setIsSharedSplit(e.target.checked)}
+                className="h-4 w-4 accent-[#064E3B]"
+              />
+              <span className="font-semibold text-slate-800">Shared Group Split (25% × 4)</span>
+            </label>
+          </div>
+
+          <input
+            value={justification}
+            onChange={(e) => setJustification(e.target.value)}
+            placeholder="Brief business justification"
+            className="min-h-[44px] w-full rounded-xl border border-slate-300 px-3.5 text-sm"
+          />
+
+          <label className="flex cursor-pointer items-center gap-2.5 rounded-xl bg-amber-50 p-3 text-xs ring-1 ring-amber-200">
+            <input
+              type="checkbox"
+              checked={soleSource}
+              onChange={(e) => setSoleSource(e.target.checked)}
+              className="h-4 w-4 accent-amber-700"
+            />
+            <span className="font-semibold text-amber-950">
+              Sole-Source / Fewer than 3 Quotes (written justification required)
+            </span>
+          </label>
+
+          {soleSource && (
+            <textarea
+              required
+              rows={2}
+              value={soleReason}
+              onChange={(e) => setSoleReason(e.target.value)}
+              placeholder="Explain why 3 competitive quotes could not be obtained..."
+              className="w-full rounded-xl border border-amber-300 bg-amber-50/40 px-3.5 py-2 text-sm"
+            />
+          )}
+
+          <div className="space-y-3">
+            {(soleSource ? quotes.slice(0, 1) : quotes).map((q, idx) => (
+              <div key={idx} className="space-y-2.5 rounded-2xl border border-slate-200 bg-slate-50 p-3.5">
+                <div className="grid gap-2 sm:grid-cols-12">
+                  <input
+                    required
+                    placeholder={`Vendor ${idx + 1} name`}
+                    value={q.vendor_name}
+                    onChange={(e) =>
+                      setQuotes((prev) =>
+                        prev.map((x, i) => (i === idx ? { ...x, vendor_name: e.target.value } : x))
+                      )
+                    }
+                    className="sm:col-span-5 min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-sm"
+                  />
+                  <select
+                    value={q.currency}
+                    onChange={(e) =>
+                      setQuotes((prev) =>
+                        prev.map((x, i) =>
+                          i === idx ? { ...x, currency: e.target.value as 'GHS' | 'USD' } : x
+                        )
+                      )
+                    }
+                    className="sm:col-span-3 min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-sm"
+                  >
+                    <option value="GHS">GHS</option>
+                    <option value="USD">USD</option>
+                  </select>
+                  <input
+                    required
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    placeholder="Amount"
+                    value={q.amount}
+                    onChange={(e) =>
+                      setQuotes((prev) =>
+                        prev.map((x, i) => (i === idx ? { ...x, amount: e.target.value } : x))
+                      )
+                    }
+                    className="sm:col-span-4 min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-sm tabular-nums"
+                  />
+                </div>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <input
+                    placeholder="Delivery / warranty note"
+                    value={q.notes}
+                    onChange={(e) =>
+                      setQuotes((prev) =>
+                        prev.map((x, i) => (i === idx ? { ...x, notes: e.target.value } : x))
+                      )
+                    }
+                    className="min-h-[40px] rounded-xl border border-slate-200 bg-white px-3 text-xs"
+                  />
+                  <label className="flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-dashed border-slate-300 bg-white px-3 text-xs font-medium text-slate-600">
+                    <Camera size={15} />
+                    <span className="truncate">{q.file ? q.file.name : 'Snap / Upload Quote'}</span>
+                    <input
+                      type="file"
+                      accept="image/*,application/pdf"
+                      className="hidden"
+                      onChange={(e) => handleQuoteFile(idx, e.target.files?.[0] ?? null)}
+                    />
+                  </label>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setCreateOpen(false)}
+              className="min-h-[48px] rounded-full px-5 text-sm font-medium text-slate-600 hover:bg-slate-100"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={busy}
+              className="min-h-[48px] rounded-full bg-[#064E3B] px-6 text-sm font-semibold text-white hover:bg-[#053d2b] disabled:opacity-60"
+            >
+              {busy ? 'Submitting…' : 'Submit for Quote Selection'}
+            </button>
+          </div>
+        </form>
+      </ResponsiveSheet>
+    </div>
+  );
+}
