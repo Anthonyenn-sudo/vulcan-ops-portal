@@ -9,7 +9,7 @@ import { getPool } from '../db/pool.js';
 import { hasRole, requireAuth } from '../middleware/auth.js';
 import { generateFinanceMemoPdf } from '../services/pdf.js';
 import { computeStageDueAt, toSqlDateTime } from '../services/sla.js';
-import { notifyProcurementStageChange } from '../services/mailer.js';
+import { notifyProcurementStageChange, revokeRequestActionTokens } from '../services/mailer.js';
 
 export const procurementRouter = Router();
 
@@ -454,6 +454,7 @@ procurementRouter.post('/:id/select-quote', requireAuth, async (req, res, next) 
       conn.release();
     }
 
+    await revokeRequestActionTokens(id);
     notifyProcurementStageChange(id).catch((e) => console.error('[Notify]', e));
     res.json({ item: await loadFullRequest(id) });
   } catch (err) {
@@ -490,6 +491,7 @@ procurementRouter.post('/:id/request-new-quotes', requireAuth, async (req, res, 
        VALUES ('PROCUREMENT', ?, ?, 'REQUESTED_NEW_QUOTES', 0, ?, ?)`,
       [id, req.user!.id, comment, now]
     );
+    await revokeRequestActionTokens(id);
     notifyProcurementStageChange(id).catch((e) => console.error('[Notify]', e));
     res.json({ item: await loadFullRequest(id) });
   } catch (err) {
@@ -549,14 +551,12 @@ procurementRouter.post('/:id/submit-memo', requireAuth, async (req, res, next) =
   }
 });
 
-// GM decision (Approve locks memo + generates PDF) — Exec can step in with override flag
+// GM decision — STRICTLY General Manager (GM) only
 procurementRouter.post('/:id/gm-decision', requireAuth, async (req, res, next) => {
   try {
-    const isGm = hasRole(req.user!, 'GM');
-    const isExec = hasRole(req.user!, 'SENIOR_MGMT');
-    if (!isGm && !isExec) {
+    if (!hasRole(req.user!, 'GM')) {
       res.status(403).json({
-        error: 'Only General Manager (or Executive step-in override) can decide on Finance Memos.',
+        error: 'Only the General Manager (GM) can approve, return, or reject Finance Memos.',
       });
       return;
     }
@@ -579,7 +579,7 @@ procurementRouter.post('/:id/gm-decision', requireAuth, async (req, res, next) =
 
     const pool = getPool();
     const now = nowSql();
-    const isOverride = !isGm && isExec;
+    let pdfAttachment: { filename: string; content: Buffer } | undefined;
 
     if (decision === 'APPROVE') {
       const full = await loadFullRequest(id);
@@ -613,9 +613,13 @@ procurementRouter.post('/:id/gm-decision', requireAuth, async (req, res, next) =
         memoBody: String(memoObj.memo_body || ''),
         execApproverName: String(full.exec_approver_name || 'Senior Management'),
         execDecidedAt: String(full.exec_decided_at || now),
-        gmApproverName: req.user!.name + (isOverride ? ' (Exec Override)' : ''),
+        gmApproverName: req.user!.name,
         gmApprovedAt: now,
       });
+      pdfAttachment = {
+        filename: pdfResult.fileName,
+        content: Buffer.from(pdfResult.buffer),
+      };
 
       await pool.execute(
         `UPDATE procurement_requests SET status = 'WITH_FINANCE', stage_entered_at = ?, stage_due_at = ?, updated_at = ?
@@ -630,8 +634,8 @@ procurementRouter.post('/:id/gm-decision', requireAuth, async (req, res, next) =
       );
       await pool.execute(
         `INSERT INTO approval_audit_logs (module, record_id, actor_id, action, is_exec_override, comment, created_at)
-         VALUES ('FINANCE_MEMO', ?, ?, 'GM_APPROVED_AND_LOCKED', ?, ?, ?)`,
-        [id, req.user!.id, isOverride ? 1 : 0, `${pdfResult.fileName} locked for Finance.`, now]
+         VALUES ('FINANCE_MEMO', ?, ?, 'GM_APPROVED_AND_LOCKED', 0, ?, ?)`,
+        [id, req.user!.id, `${pdfResult.fileName} locked for Finance.`, now]
       );
     } else {
       const nextStatus = decision === 'RETURN' ? 'RETURNED_FOR_EDIT' : 'REJECTED';
@@ -645,21 +649,18 @@ procurementRouter.post('/:id/gm-decision', requireAuth, async (req, res, next) =
       );
       await pool.execute(
         `INSERT INTO approval_audit_logs (module, record_id, actor_id, action, is_exec_override, comment, created_at)
-         VALUES ('FINANCE_MEMO', ?, ?, ?, ?, ?, ?)`,
+         VALUES ('FINANCE_MEMO', ?, ?, ?, 0, ?, ?)`,
         [
           id,
           req.user!.id,
           decision === 'RETURN' ? 'GM_RETURNED_FOR_EDIT' : 'GM_REJECTED',
-          isOverride ? 1 : 0,
           comment ?? null,
           now,
         ]
       );
     }
 
-    if (decision !== 'REJECT') {
-      notifyProcurementStageChange(id).catch((e) => console.error('[Notify]', e));
-    }
+    notifyProcurementStageChange(id, { pdfAttachment }).catch((e) => console.error('[Notify]', e));
     res.json({ item: await loadFullRequest(id) });
   } catch (err) {
     next(err);
@@ -717,11 +718,11 @@ procurementRouter.get('/:id/pdf', requireAuth, async (req, res, next) => {
   }
 });
 
-// Finance: Mark Paid & attach receipt
+// Finance: Mark Paid & attach receipt — STRICTLY Finance Team only
 procurementRouter.post('/:id/mark-paid', requireAuth, upload.single('receipt'), async (req, res, next) => {
   try {
-    if (!hasRole(req.user!, 'FINANCE', 'SENIOR_MGMT')) {
-      res.status(403).json({ error: 'Only Finance Team can mark memos Paid.' });
+    if (!hasRole(req.user!, 'FINANCE')) {
+      res.status(403).json({ error: 'Only the Finance Team can mark memos as Paid & Closed.' });
       return;
     }
     const id = Number(req.params.id);
@@ -756,15 +757,10 @@ procurementRouter.post('/:id/mark-paid', requireAuth, upload.single('receipt'), 
     );
     await pool.execute(
       `INSERT INTO approval_audit_logs (module, record_id, actor_id, action, is_exec_override, comment, created_at)
-       VALUES ('FINANCE_MEMO', ?, ?, 'MARKED_PAID_CLOSED', ?, ?, ?)`,
-      [
-        id,
-        req.user!.id,
-        !hasRole(req.user!, 'FINANCE') && hasRole(req.user!, 'SENIOR_MGMT') ? 1 : 0,
-        `Payment ref: ${paymentRef}`,
-        now,
-      ]
+       VALUES ('FINANCE_MEMO', ?, ?, 'MARKED_PAID_CLOSED', 0, ?, ?)`,
+      [id, req.user!.id, `Payment ref: ${paymentRef}`, now]
     );
+    notifyProcurementStageChange(id).catch((e) => console.error('[Notify]', e));
     res.json({ item: await loadFullRequest(id) });
   } catch (err) {
     next(err);

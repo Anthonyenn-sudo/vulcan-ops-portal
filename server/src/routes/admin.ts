@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { config } from '../config.js';
 import { getPool } from '../db/pool.js';
 import { loadAuthUser, parseAliases, requireAuth, requireRole } from '../middleware/auth.js';
+import { sendInviteEmail } from '../services/mailer.js';
 
 export const adminRouter = Router();
 
@@ -245,10 +246,18 @@ adminRouter.post('/users', requireAuth, requireRole('SYS_ADMIN', 'SENIOR_MGMT'),
     }
 
     const inviteUrl = buildInviteUrl(req, token);
+    const emailResult = await sendInviteEmail({
+      name: d.name.trim(),
+      to: email,
+      inviteUrl,
+      expiresAt,
+      isResend: false,
+    });
     res.status(201).json({
       user: await loadAuthUser(uid),
       inviteUrl,
       expiresAt,
+      emailSent: emailResult.sent,
     });
   } catch (err) {
     next(err);
@@ -280,11 +289,20 @@ adminRouter.post('/users/:id/resend-invite', requireAuth, requireRole('SYS_ADMIN
       `UPDATE users SET status = 'INVITED', active = 1, invite_token = ?, invite_expires_at = ?, invited_by = ? WHERE id = ?`,
       [token, expiresAt, req.user!.id, uid]
     );
+    const inviteUrl = buildInviteUrl(req, token);
+    const emailResult = await sendInviteEmail({
+      name: String(target.name),
+      to: String(target.primary_email),
+      inviteUrl,
+      expiresAt,
+      isResend: true,
+    });
     res.json({
-      inviteUrl: buildInviteUrl(req, token),
+      inviteUrl,
       expiresAt,
       name: String(target.name),
       primary_email: String(target.primary_email),
+      emailSent: emailResult.sent,
     });
   } catch (err) {
     next(err);

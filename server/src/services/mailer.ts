@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import nodemailer, { type Transporter } from 'nodemailer';
 import type mysql from 'mysql2/promise';
 import { config } from '../config.js';
@@ -22,11 +23,43 @@ function getTransporter(): Transporter | null {
   return cachedTransporter;
 }
 
+function escapeHtml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+export async function createActionToken(opts: {
+  requestId: number;
+  quoteId?: number | null;
+  actionType: 'SELECT_QUOTE' | 'REJECT_QUOTES' | 'VIEW_QUOTE';
+  actorUserId?: number | null;
+}): Promise<string> {
+  const token = crypto.randomBytes(24).toString('hex');
+  await getPool().execute(
+    `INSERT INTO email_action_tokens (token, request_id, quote_id, action_type, actor_user_id)
+     VALUES (?, ?, ?, ?, ?)`,
+    [token, opts.requestId, opts.quoteId ?? null, opts.actionType, opts.actorUserId ?? null]
+  );
+  return token;
+}
+
+export async function revokeRequestActionTokens(requestId: number): Promise<void> {
+  const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
+  await getPool().execute(
+    `UPDATE email_action_tokens SET revoked_at = ? WHERE request_id = ? AND revoked_at IS NULL`,
+    [now, requestId]
+  );
+}
+
 export function buildBrandedEmail(opts: {
   eyebrow: string;
   headline: string;
   intro: string;
   rows?: { label: string; value: string }[];
+  extraHtml?: string;
   ctaLabel?: string;
   ctaUrl?: string;
   tone?: 'default' | 'warning' | 'urgent';
@@ -37,8 +70,8 @@ export function buildBrandedEmail(opts: {
     .map(
       (r) => `
       <tr>
-        <td style="padding:8px 0;color:#64748b;font-size:12px;width:36%;border-bottom:1px solid #f1f5f9;">${r.label}</td>
-        <td style="padding:8px 0;color:#0f172a;font-size:13px;font-weight:600;border-bottom:1px solid #f1f5f9;">${r.value}</td>
+        <td style="padding:8px 0;color:#64748b;font-size:12px;width:36%;border-bottom:1px solid #f1f5f9;">${escapeHtml(r.label)}</td>
+        <td style="padding:8px 0;color:#0f172a;font-size:13px;font-weight:600;border-bottom:1px solid #f1f5f9;">${escapeHtml(r.value)}</td>
       </tr>`
     )
     .join('');
@@ -47,7 +80,7 @@ export function buildBrandedEmail(opts: {
     opts.ctaUrl && opts.ctaLabel
       ? `<div style="margin-top:24px;">
            <a href="${opts.ctaUrl}" style="display:inline-block;background:${accent};color:#ffffff;text-decoration:none;font-size:13px;font-weight:700;padding:12px 22px;border-radius:999px;">
-             ${opts.ctaLabel} &rarr;
+             ${escapeHtml(opts.ctaLabel)} &rarr;
            </a>
          </div>`
       : '';
@@ -59,17 +92,18 @@ export function buildBrandedEmail(opts: {
       <table width="100%" cellpadding="0" cellspacing="0" style="padding:28px 14px;">
         <tr>
           <td align="center">
-            <table width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;background:#ffffff;border-radius:20px;overflow:hidden;border:1px solid #e2e8f0;">
+            <table width="100%" cellpadding="0" cellspacing="0" style="max-width:600px;background:#ffffff;border-radius:20px;overflow:hidden;border:1px solid #e2e8f0;">
               <tr>
                 <td style="background:${accent};padding:18px 26px;color:#ffffff;">
-                  <div style="font-size:10px;letter-spacing:0.14em;text-transform:uppercase;opacity:0.85;font-weight:700;">${opts.eyebrow}</div>
-                  <div style="font-size:19px;font-weight:800;margin-top:4px;line-height:1.25;">${opts.headline}</div>
+                  <div style="font-size:10px;letter-spacing:0.14em;text-transform:uppercase;opacity:0.85;font-weight:700;">${escapeHtml(opts.eyebrow)}</div>
+                  <div style="font-size:19px;font-weight:800;margin-top:4px;line-height:1.25;">${escapeHtml(opts.headline)}</div>
                 </td>
               </tr>
               <tr>
                 <td style="padding:24px 26px;">
-                  <p style="margin:0 0 16px;font-size:14px;line-height:1.55;color:#334155;">${opts.intro}</p>
+                  <p style="margin:0 0 16px;font-size:14px;line-height:1.55;color:#334155;">${escapeHtml(opts.intro)}</p>
                   ${rowsHtml ? `<table width="100%" cellpadding="0" cellspacing="0">${rowsHtml}</table>` : ''}
+                  ${opts.extraHtml ?? ''}
                   ${ctaHtml}
                   <p style="margin:26px 0 0;padding-top:14px;border-top:1px solid #e2e8f0;font-size:11px;color:#94a3b8;">
                     Vulcan Group Unified Operations Portal &middot; Automated notification
@@ -88,11 +122,12 @@ export async function sendLoggedEmail(opts: {
   module: string;
   recordId: number;
   stageKey: string;
-  reminderType: 'INSTANT' | 'NUDGE_50' | 'WARNING_2H' | 'OVERDUE_ESCALATION' | 'DIGEST' | 'TEST';
+  reminderType: 'INSTANT' | 'NUDGE_50' | 'WARNING_2H' | 'OVERDUE_ESCALATION' | 'DIGEST' | 'INVITE' | 'TEST';
   to: string;
   cc?: string[];
   subject: string;
   html: string;
+  attachments?: { filename: string; content: Buffer; contentType?: string }[];
   skipDedupe?: boolean;
 }): Promise<{ sent: boolean; skipped?: boolean; error?: string }> {
   const pool = getPool();
@@ -125,6 +160,7 @@ export async function sendLoggedEmail(opts: {
       cc: opts.cc && opts.cc.length > 0 ? opts.cc : undefined,
       subject: opts.subject,
       html: opts.html,
+      attachments: opts.attachments,
     });
     await pool.execute(
       `INSERT IGNORE INTO email_logs (module, record_id, stage_key, reminder_type, recipient_email, subject, status)
@@ -144,6 +180,42 @@ export async function sendLoggedEmail(opts: {
   }
 }
 
+export async function sendInviteEmail(opts: {
+  name: string;
+  to: string;
+  inviteUrl: string;
+  expiresAt: string;
+  isResend?: boolean;
+}): Promise<{ sent: boolean; skipped?: boolean; error?: string }> {
+  const html = buildBrandedEmail({
+    eyebrow: opts.isResend ? 'Vulcan Group · New Activation Link' : 'Vulcan Group · You Are Invited',
+    headline: opts.isResend ? 'Your Fresh Portal Invite Link' : `Welcome to Vulcan Ops, ${opts.name.split(' ')[0]}`,
+    intro: opts.isResend
+      ? `Here is a fresh single-use activation link for your Vulcan Group Operations Portal account. Sign in with ${opts.to} to activate your access.`
+      : `You have been invited to join the Vulcan Group Unified Operations Portal. Click below and sign in with your corporate Google Workspace account (${opts.to}) to accept.`,
+    rows: [
+      { label: 'Invited Account', value: opts.to },
+      { label: 'Link Expires', value: formatUtcDateTime(opts.expiresAt) },
+    ],
+    ctaLabel: 'Accept Invitation',
+    ctaUrl: opts.inviteUrl,
+    tone: 'default',
+  });
+
+  return sendLoggedEmail({
+    module: 'INVITE',
+    recordId: 0,
+    stageKey: `${Date.now()}`,
+    reminderType: 'INVITE',
+    to: opts.to,
+    subject: opts.isResend
+      ? '[Vulcan Ops] New Activation Link'
+      : '[Vulcan Ops] You are invited to the Operations Portal',
+    html,
+    skipDedupe: true,
+  });
+}
+
 async function getUsersByRole(role: string): Promise<{ id: number; name: string; email: string }[]> {
   const [rows] = await getPool().query<mysql.RowDataPacket[]>(
     `SELECT u.id, u.name, u.primary_email AS email
@@ -158,16 +230,20 @@ async function getUsersByRole(role: string): Promise<{ id: number; name: string;
 export async function getStageRecipients(
   status: string,
   requesterId: number
-): Promise<{ name: string; email: string }[]> {
+): Promise<{ id?: number; name: string; email: string }[]> {
   if (status === 'PENDING_QUOTE_SELECTION') return getUsersByRole('SENIOR_MGMT');
   if (status === 'PENDING_GM_APPROVAL') return getUsersByRole('GM');
   if (status === 'WITH_FINANCE') return getUsersByRole('FINANCE');
   if (status === 'QUOTE_SELECTED' || status === 'RETURNED_FOR_EDIT') {
     const [rows] = await getPool().query<mysql.RowDataPacket[]>(
-      `SELECT name, primary_email AS email FROM users WHERE id = ? AND active = 1`,
+      `SELECT id, name, primary_email AS email FROM users WHERE id = ? AND active = 1`,
       [requesterId]
     );
-    return rows.map((r) => ({ name: String(r.name), email: String(r.email) }));
+    return rows.map((r) => ({
+      id: Number(r.id),
+      name: String(r.name),
+      email: String(r.email),
+    }));
   }
   return [];
 }
@@ -184,19 +260,34 @@ function stageActionLabel(status: string): string {
       return 'GM Review & Lock PDF';
     case 'WITH_FINANCE':
       return 'Process Payment & Close';
+    case 'PAID_CLOSED':
+      return 'Payment Completed & Closed';
+    case 'REJECTED':
+      return 'Memo Rejected';
     default:
       return 'Review Memo';
   }
 }
 
 /**
- * Fires T=0 instant email to the next approver(s) when a procurement request advances stage.
+ * Fires T=0 instant email to the next responsible role at every memo stage.
+ * - PENDING_QUOTE_SELECTION: rich email to SENIOR_MGMT with inline quote cards, View Quote, Select Quote, and Reject w/ Note buttons.
+ * - QUOTE_SELECTED: notifies Requester to draft memo.
+ * - PENDING_GM_APPROVAL: notifies GM to approve/return/reject.
+ * - WITH_FINANCE: notifies BOTH Finance AND Requester (with locked Official PDF attached!).
+ * - PAID_CLOSED: notifies Requester (CC: GM) that payment is complete.
  */
-export async function notifyProcurementStageChange(requestId: number): Promise<void> {
+export async function notifyProcurementStageChange(
+  requestId: number,
+  opts?: { pdfAttachment?: { filename: string; content: Buffer } }
+): Promise<void> {
   const pool = getPool();
   const [rows] = await pool.query<mysql.RowDataPacket[]>(
-    `SELECT pr.id, pr.title, pr.status, pr.priority, pr.requester_id, pr.stage_due_at,
-            u.name AS requester_name, e.code AS entity_code, fm.ref_code
+    `SELECT pr.id, pr.title, pr.justification, pr.sole_source_flag, pr.sole_source_reason,
+            pr.status, pr.priority, pr.requester_id, pr.selected_quote_id, pr.exec_comment, pr.stage_due_at,
+            u.name AS requester_name, u.primary_email AS requester_email,
+            e.code AS entity_code, fm.ref_code, fm.gm_comment, fm.payment_reference,
+            fm.approved_amount, fm.currency, fm.beneficiary_name
      FROM procurement_requests pr
      JOIN users u ON u.id = pr.requester_id
      LEFT JOIN entities e ON e.id = pr.entity_id
@@ -207,29 +298,257 @@ export async function notifyProcurementStageChange(requestId: number): Promise<v
   const pr = rows[0];
   if (!pr) return;
 
-  const recipients = await getStageRecipients(String(pr.status), Number(pr.requester_id));
-  if (recipients.length === 0) return;
-
+  const status = String(pr.status);
+  const baseUrl = config.appUrl.replace(/\/$/, '');
   const code = pr.ref_code ? String(pr.ref_code) : pr.entity_code ? String(pr.entity_code) : 'GRP';
-  const actionLabel = stageActionLabel(String(pr.status));
-  const deepUrl = `${config.appUrl.replace(/\/$/, '')}/memos?id=${pr.id}`;
+  const deepUrl = `${baseUrl}/memos?id=${pr.id}`;
   const dueText = pr.stage_due_at ? formatUtcDateTime(String(pr.stage_due_at)) : 'Within 24 working hours';
   const isUrgent = pr.priority === 'URGENT';
 
+  // 1. Rich Executive Quote Selection Email (with direct preview & signed action links)
+  if (status === 'PENDING_QUOTE_SELECTION') {
+    const execs = await getUsersByRole('SENIOR_MGMT');
+    if (execs.length === 0) return;
+
+    const [quotes] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT id, vendor_name, currency, amount, notes, file_name,
+              (file_data IS NOT NULL OR storage_path IS NOT NULL) AS has_file
+       FROM vendor_quotes WHERE request_id = ? ORDER BY id ASC`,
+      [requestId]
+    );
+
+    const viewTokens = new Map<number, string>();
+    for (const q of quotes) {
+      if (q.has_file) {
+        viewTokens.set(
+          Number(q.id),
+          await createActionToken({
+            requestId,
+            quoteId: Number(q.id),
+            actionType: 'VIEW_QUOTE',
+          })
+        );
+      }
+    }
+
+    for (const exec of execs) {
+      const rejectToken = await createActionToken({
+        requestId,
+        actionType: 'REJECT_QUOTES',
+        actorUserId: exec.id,
+      });
+
+      const quoteCards: string[] = [];
+      for (const q of quotes) {
+        const selectToken = await createActionToken({
+          requestId,
+          quoteId: Number(q.id),
+          actionType: 'SELECT_QUOTE',
+          actorUserId: exec.id,
+        });
+        const vTok = viewTokens.get(Number(q.id));
+        const amt = `${q.currency} ${Number(q.amount).toLocaleString('en-US', {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        })}`;
+        quoteCards.push(`
+          <div style="margin-top:12px;border:1px solid #e2e8f0;border-radius:14px;padding:14px 16px;background:#f8fafc;">
+            <table width="100%" cellpadding="0" cellspacing="0">
+              <tr>
+                <td style="font-size:14px;font-weight:700;color:#0f172a;">${escapeHtml(String(q.vendor_name))}</td>
+                <td align="right" style="font-size:15px;font-weight:800;color:#065f46;">${escapeHtml(amt)}</td>
+              </tr>
+            </table>
+            <div style="margin-top:6px;font-size:12px;color:#475569;">
+              <strong>Delivery / Warranty:</strong> ${escapeHtml(q.notes ? String(q.notes) : 'No note provided')}
+            </div>
+            <div style="margin-top:12px;">
+              ${
+                vTok
+                  ? `<a href="${baseUrl}/api/email-actions/preview-quote/${vTok}" style="display:inline-block;margin-right:8px;margin-bottom:6px;padding:8px 14px;border-radius:999px;background:#ffffff;border:1px solid #cbd5e1;color:#0f172a;text-decoration:none;font-size:12px;font-weight:600;">View Quote</a>`
+                  : ''
+              }
+              <a href="${baseUrl}/api/email-actions/act/${selectToken}" style="display:inline-block;margin-bottom:6px;padding:8px 16px;border-radius:999px;background:#065f46;color:#ffffff;text-decoration:none;font-size:12px;font-weight:700;">Select This Quote</a>
+            </div>
+          </div>
+        `);
+      }
+
+      const extraHtml = `
+        ${
+          pr.justification
+            ? `<div style="margin-top:16px;padding:12px 14px;border-radius:12px;background:#f8fafc;border:1px solid #e2e8f0;">
+                 <div style="font-size:10px;font-weight:700;letter-spacing:0.1em;text-transform:uppercase;color:#64748b;">Brief Justification</div>
+                 <div style="margin-top:4px;font-size:13px;color:#1e293b;line-height:1.5;">${escapeHtml(String(pr.justification))}</div>
+               </div>`
+            : ''
+        }
+        ${
+          pr.sole_source_flag
+            ? `<div style="margin-top:12px;padding:12px 14px;border-radius:12px;background:#fffbeb;border:1px solid #fcd34d;font-size:12px;color:#92400e;">
+                 <strong>Sole-Source Request:</strong> ${escapeHtml(String(pr.sole_source_reason || ''))}
+               </div>`
+            : ''
+        }
+        <div style="margin-top:18px;font-size:11px;font-weight:700;letter-spacing:0.1em;text-transform:uppercase;color:#64748b;">
+          Vendor Quotes (${quotes.length})
+        </div>
+        ${quoteCards.join('')}
+        <div style="margin-top:16px;">
+          <a href="${baseUrl}/api/email-actions/act/${rejectToken}" style="display:inline-block;padding:10px 18px;border-radius:999px;background:#fff1f2;border:1px solid #fda4af;color:#be123c;text-decoration:none;font-size:12px;font-weight:700;">
+            Reject / Request New Quotes with Note
+          </a>
+        </div>
+      `;
+
+      const html = buildBrandedEmail({
+        eyebrow: `${code} · ${isUrgent ? 'URGENT · ' : ''}QUOTE SELECTION`,
+        headline: String(pr.title),
+        intro: `${pr.requester_name} submitted ${quotes.length} vendor quote(s) for your selection. Review and decide directly below — links expire automatically once a decision is made.`,
+        rows: [
+          { label: 'Entity', value: code },
+          { label: 'Requested By', value: String(pr.requester_name) },
+          { label: 'Priority', value: String(pr.priority) },
+          { label: 'Stage Due By', value: dueText },
+        ],
+        extraHtml,
+        ctaLabel: 'Open in Portal',
+        ctaUrl: deepUrl,
+        tone: isUrgent ? 'urgent' : 'default',
+      });
+
+      await sendLoggedEmail({
+        module: 'PROCUREMENT',
+        recordId: requestId,
+        stageKey: `${status}`,
+        reminderType: 'INSTANT',
+        to: exec.email,
+        subject: `[${code}]${isUrgent ? ' URGENT:' : ''} Quote Selection Needed — ${pr.title}`,
+        html,
+      });
+    }
+    return;
+  }
+
+  // 2. GM Approved -> Notify BOTH Finance AND Requester (with Official PDF attached)
+  if (status === 'WITH_FINANCE') {
+    const financeTeam = await getUsersByRole('FINANCE');
+    const recipients = [
+      ...financeTeam.map((f) => ({ name: f.name, email: f.email })),
+      { name: String(pr.requester_name), email: String(pr.requester_email) },
+    ];
+    const amtText =
+      pr.approved_amount != null
+        ? `${pr.currency || 'GHS'} ${Number(pr.approved_amount).toLocaleString('en-US', {
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2,
+          })}`
+        : '—';
+
+    const html = buildBrandedEmail({
+      eyebrow: `${code} · GM APPROVED & LOCKED`,
+      headline: `Finance Memo Ready for Payment`,
+      intro: `The General Manager has approved and permanently locked ${code}. Finance may now process payment and attach the receipt to close this request.`,
+      rows: [
+        { label: 'Memo Ref', value: code },
+        { label: 'Request', value: String(pr.title) },
+        { label: 'Beneficiary', value: String(pr.beneficiary_name || '—') },
+        { label: 'Approved Amount', value: amtText },
+        { label: 'Requested By', value: String(pr.requester_name) },
+      ],
+      ctaLabel: 'Open Memo in Portal',
+      ctaUrl: deepUrl,
+      tone: 'default',
+    });
+
+    const seen = new Set<string>();
+    for (const rec of recipients) {
+      const key = rec.email.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      await sendLoggedEmail({
+        module: 'PROCUREMENT',
+        recordId: requestId,
+        stageKey: status,
+        reminderType: 'INSTANT',
+        to: rec.email,
+        subject: `[${code}] Approved & Locked — Ready for Payment: ${pr.title}`,
+        html,
+        attachments: opts?.pdfAttachment
+          ? [
+              {
+                filename: opts.pdfAttachment.filename,
+                content: opts.pdfAttachment.content,
+                contentType: 'application/pdf',
+              },
+            ]
+          : undefined,
+      });
+    }
+    return;
+  }
+
+  // 3. Paid & Closed -> Notify Requester (CC: GM)
+  if (status === 'PAID_CLOSED') {
+    const gms = await getUsersByRole('GM');
+    const html = buildBrandedEmail({
+      eyebrow: `${code} · PAID & CLOSED`,
+      headline: 'Payment Completed',
+      intro: `Finance has marked your request as Paid & Closed. You can view the receipt and official memo in the portal anytime.`,
+      rows: [
+        { label: 'Memo Ref', value: code },
+        { label: 'Request', value: String(pr.title) },
+        { label: 'Payment Ref', value: String(pr.payment_reference || '—') },
+      ],
+      ctaLabel: 'View Closed Memo',
+      ctaUrl: deepUrl,
+      tone: 'default',
+    });
+    await sendLoggedEmail({
+      module: 'PROCUREMENT',
+      recordId: requestId,
+      stageKey: status,
+      reminderType: 'INSTANT',
+      to: String(pr.requester_email),
+      cc: gms.map((g) => g.email),
+      subject: `[${code}] Paid & Closed — ${pr.title}`,
+      html,
+    });
+    return;
+  }
+
+  // 4. All other stages (QUOTE_SELECTED, RETURNED_FOR_EDIT, PENDING_GM_APPROVAL, REJECTED)
+  const recipients =
+    status === 'REJECTED'
+      ? [{ name: String(pr.requester_name), email: String(pr.requester_email) }]
+      : await getStageRecipients(status, Number(pr.requester_id));
+  if (recipients.length === 0) return;
+
+  const actionLabel = stageActionLabel(status);
+  const note =
+    status === 'RETURNED_FOR_EDIT' || status === 'REJECTED'
+      ? String(pr.gm_comment || pr.exec_comment || '')
+      : '';
+
   const html = buildBrandedEmail({
-    eyebrow: `${code} · ${isUrgent ? 'URGENT' : 'ACTION REQUIRED'}`,
+    eyebrow: `${code} · ${status === 'REJECTED' ? 'REJECTED' : isUrgent ? 'URGENT' : 'ACTION REQUIRED'}`,
     headline: actionLabel,
-    intro: `A procurement item is waiting on your action in the Vulcan Group Operations Portal.`,
+    intro:
+      status === 'QUOTE_SELECTED'
+        ? `A winning quote has been selected by Senior Management. Please complete your Finance Memo draft and submit it to the General Manager.`
+        : note
+        ? `Note from reviewer: "${note}"`
+        : `A procurement item is waiting on your action in the Vulcan Group Operations Portal.`,
     rows: [
       { label: 'Request', value: String(pr.title) },
       { label: 'Entity / Ref', value: code },
       { label: 'Requested By', value: String(pr.requester_name) },
       { label: 'Priority', value: String(pr.priority) },
-      { label: 'Stage Due By', value: dueText },
+      ...(status !== 'REJECTED' ? [{ label: 'Stage Due By', value: dueText }] : []),
     ],
     ctaLabel: 'Open Request',
     ctaUrl: deepUrl,
-    tone: isUrgent ? 'urgent' : 'default',
+    tone: status === 'REJECTED' || isUrgent ? 'urgent' : 'default',
   });
 
   const subject = `[${code}]${isUrgent ? ' URGENT:' : ''} ${actionLabel} — ${pr.title}`;
@@ -237,8 +556,8 @@ export async function notifyProcurementStageChange(requestId: number): Promise<v
     recipients.map((rec) =>
       sendLoggedEmail({
         module: 'PROCUREMENT',
-        recordId: Number(pr.id),
-        stageKey: `${pr.status}`,
+        recordId: requestId,
+        stageKey: status,
         reminderType: 'INSTANT',
         to: rec.email,
         subject,
@@ -359,7 +678,7 @@ export async function runSlaReminderSweep(opts?: { forceOutsideHours?: boolean }
 }
 
 /**
- * Daily 7:30 AM GMT Morning Action Digest — sends ONE consolidated email per user with open items.
+ * Daily 7:30 AM GMT Morning Action Digest — ONE consolidated email per user with open items.
  */
 export async function runMorningDigest(): Promise<{ usersEmailed: number; totalOpenItems: number }> {
   const pool = getPool();

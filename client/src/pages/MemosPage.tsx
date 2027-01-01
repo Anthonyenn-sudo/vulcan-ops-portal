@@ -1042,7 +1042,7 @@ export function MemosPage() {
                   </div>
                 )}
 
-                {selected.status === 'PENDING_GM_APPROVAL' && (isGm || isExec) && (
+                {selected.status === 'PENDING_GM_APPROVAL' && isGm && (
                   <div className="border-t border-slate-200 pt-3 space-y-2.5">
                     <input
                       value={gmComment}
@@ -1079,7 +1079,7 @@ export function MemosPage() {
                   </div>
                 )}
 
-                {selected.status === 'WITH_FINANCE' && (isFinance || isExec) && (
+                {selected.status === 'WITH_FINANCE' && isFinance && (
                   <div className="border-t border-slate-200 pt-3 space-y-2.5">
                     <input
                       value={paymentRef}

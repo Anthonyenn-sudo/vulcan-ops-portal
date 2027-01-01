@@ -112,27 +112,34 @@ export function AdminPage() {
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
-      const res = await api<{ user: User; inviteUrl: string; expiresAt: string }>(
-        '/api/admin/users',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            name: name.trim(),
-            primary_email: email.trim(),
-            job_title: jobTitle.trim() || 'Team Member',
-            aliases,
-            entity_ids: entityIds.length ? entityIds : entities.map((e) => e.id),
-            roles: roles.length ? roles : ['STAFF'],
-          }),
-        }
-      );
+      const res = await api<{
+        user: User;
+        inviteUrl: string;
+        expiresAt: string;
+        emailSent?: boolean;
+      }>('/api/admin/users', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: name.trim(),
+          primary_email: email.trim(),
+          job_title: jobTitle.trim() || 'Team Member',
+          aliases,
+          entity_ids: entityIds.length ? entityIds : entities.map((e) => e.id),
+          roles: roles.length ? roles : ['STAFF'],
+        }),
+      });
       setShareCard({
         name: name.trim(),
         email: email.trim(),
         inviteUrl: res.inviteUrl,
         expiresAt: res.expiresAt,
       });
-      toast('Invite created', `Share the single-use link with ${name.trim()}.`);
+      toast(
+        res.emailSent ? 'Invite emailed automatically' : 'Invite created',
+        res.emailSent
+          ? `Sent activation link to ${email.trim()}.`
+          : `Share the single-use link with ${name.trim()}.`
+      );
       setName('');
       setEmail('');
       setJobTitle('Team Member');
@@ -148,17 +155,23 @@ export function AdminPage() {
 
   const handleResendInvite = async (target: User) => {
     try {
-      const res = await api<{ inviteUrl: string; expiresAt: string; name: string; primary_email: string }>(
-        `/api/admin/users/${target.id}/resend-invite`,
-        { method: 'POST' }
-      );
+      const res = await api<{
+        inviteUrl: string;
+        expiresAt: string;
+        name: string;
+        primary_email: string;
+        emailSent?: boolean;
+      }>(`/api/admin/users/${target.id}/resend-invite`, { method: 'POST' });
       setShareCard({
         name: res.name,
         email: res.primary_email,
         inviteUrl: res.inviteUrl,
         expiresAt: res.expiresAt,
       });
-      toast('Fresh invite link generated', 'Expires in 7 days.');
+      toast(
+        res.emailSent ? 'Activation link emailed' : 'Fresh invite link generated',
+        res.emailSent ? `Sent to ${res.primary_email}.` : 'Expires in 7 days.'
+      );
       await reload();
     } catch (err) {
       toast('Could not resend invite', err instanceof Error ? err.message : undefined, 'error');
