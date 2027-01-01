@@ -12,6 +12,8 @@ export interface Entity {
   scope_summary: string;
 }
 
+export type UserStatus = 'INVITED' | 'ACTIVE' | 'DISABLED';
+
 export interface User {
   id: number;
   primary_email: string;
@@ -20,6 +22,10 @@ export interface User {
   job_title: string;
   avatar_url: string | null;
   active: boolean;
+  status?: UserStatus;
+  invite_url?: string | null;
+  invite_expires_at?: string | null;
+  accepted_at?: string | null;
   entity_ids: number[];
   entity_codes: EntityCode[];
   roles: Role[];

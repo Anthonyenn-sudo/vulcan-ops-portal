@@ -1,10 +1,57 @@
+import crypto from 'node:crypto';
 import { Router } from 'express';
 import type mysql from 'mysql2/promise';
 import { z } from 'zod';
+import { config } from '../config.js';
 import { getPool } from '../db/pool.js';
-import { loadAuthUser, requireAuth, requireRole } from '../middleware/auth.js';
+import { loadAuthUser, parseAliases, requireAuth, requireRole } from '../middleware/auth.js';
 
 export const adminRouter = Router();
+
+const INVITE_TTL_DAYS = 7;
+
+function makeInviteExpirySql(): string {
+  return new Date(Date.now() + INVITE_TTL_DAYS * 24 * 60 * 60 * 1000)
+    .toISOString()
+    .replace('T', ' ')
+    .slice(0, 19);
+}
+
+function makeInviteToken(): string {
+  return crypto.randomBytes(24).toString('hex');
+}
+
+function buildInviteUrl(req: import('express').Request, token: string): string {
+  const origin = config.isProd
+    ? config.appUrl.replace(/\/$/, '')
+    : (req.headers.origin as string) || config.appUrl.replace(/\/$/, '');
+  return `${origin}/invite/${token}`;
+}
+
+/**
+ * Ensures an email (primary or alias) is not already bound to another user account.
+ */
+async function findEmailConflict(
+  emails: string[],
+  excludeUserId?: number
+): Promise<{ email: string; existingName: string } | null> {
+  const pool = getPool();
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT id, name, primary_email, aliases_json FROM users`
+  );
+  const targets = new Set(emails.map((e) => e.toLowerCase().trim()).filter(Boolean));
+  for (const r of rows) {
+    if (excludeUserId && Number(r.id) === excludeUserId) continue;
+    const primary = String(r.primary_email).toLowerCase();
+    const aliases = parseAliases(r.aliases_json).map((a) => a.toLowerCase());
+    for (const candidate of [primary, ...aliases]) {
+      if (targets.has(candidate)) {
+        return { email: candidate, existingName: String(r.name) };
+      }
+    }
+  }
+  return null;
+}
 
 // Reference entities for authenticated users
 adminRouter.get('/entities', requireAuth, async (_req, res, next) => {
@@ -75,17 +122,18 @@ adminRouter.patch('/domains/:id', requireAuth, requireRole('SYS_ADMIN', 'SENIOR_
   }
 });
 
-// List all users (Admin / Exec / Admin Mgr)
-adminRouter.get('/users', requireAuth, requireRole('SYS_ADMIN', 'SENIOR_MGMT', 'ADMIN'), async (_req, res, next) => {
+// List all users (including invite status & link metadata)
+adminRouter.get('/users', requireAuth, requireRole('SYS_ADMIN', 'SENIOR_MGMT', 'ADMIN'), async (req, res, next) => {
   try {
-    const [rows] = await getPool().query<mysql.RowDataPacket[]>(
+    const pool = getPool();
+    const [rows] = await pool.query<mysql.RowDataPacket[]>(
       `SELECT id FROM users ORDER BY active DESC, name ASC`
     );
     const users = await Promise.all(
       rows.map(async (r) => {
-        const pool = getPool();
         const [uRows] = await pool.query<mysql.RowDataPacket[]>(
-          `SELECT id, primary_email, aliases_json, name, job_title, avatar_url, active, last_login_at
+          `SELECT id, primary_email, aliases_json, name, job_title, avatar_url, active, status,
+                  invite_token, invite_expires_at, accepted_at, last_login_at
            FROM users WHERE id = ?`,
           [r.id]
         );
@@ -98,14 +146,19 @@ adminRouter.get('/users', requireAuth, requireRole('SYS_ADMIN', 'SENIOR_MGMT', '
           `SELECT role FROM user_roles WHERE user_id = ? ORDER BY role ASC`,
           [r.id]
         );
+        const token = u.invite_token ? String(u.invite_token) : null;
         return {
           id: Number(u.id),
           primary_email: String(u.primary_email),
-          aliases: JSON.parse(String(u.aliases_json || '[]')),
+          aliases: parseAliases(u.aliases_json),
           name: String(u.name),
           job_title: String(u.job_title),
           avatar_url: u.avatar_url ? String(u.avatar_url) : null,
           active: Boolean(u.active),
+          status: u.status ? String(u.status) : 'ACTIVE',
+          invite_url: token ? buildInviteUrl(req, token) : null,
+          invite_expires_at: u.invite_expires_at ? String(u.invite_expires_at) : null,
+          accepted_at: u.accepted_at ? String(u.accepted_at) : null,
           last_login_at: u.last_login_at ? String(u.last_login_at) : null,
           entity_ids: ents.map((e) => Number(e.id)),
           entity_codes: ents.map((e) => String(e.code)),
@@ -130,6 +183,7 @@ const createUserSchema = z.object({
   roles: z.array(roleEnum).min(1),
 });
 
+// Invite-only onboarding: creates an INVITED record + single-use 7-day invite token
 adminRouter.post('/users', requireAuth, requireRole('SYS_ADMIN', 'SENIOR_MGMT'), async (req, res, next) => {
   try {
     const parsed = createUserSchema.safeParse(req.body);
@@ -139,6 +193,7 @@ adminRouter.post('/users', requireAuth, requireRole('SYS_ADMIN', 'SENIOR_MGMT'),
     }
     const d = parsed.data;
     const email = d.primary_email.toLowerCase().trim();
+    const aliases = d.aliases.map((a) => a.toLowerCase().trim()).filter((a) => a !== email);
     const domain = email.split('@')[1] ?? '';
     const pool = getPool();
 
@@ -151,9 +206,35 @@ adminRouter.post('/users', requireAuth, requireRole('SYS_ADMIN', 'SENIOR_MGMT'),
       return;
     }
 
+    // Check alias domains too
+    for (const alias of aliases) {
+      const aDomain = alias.split('@')[1] ?? '';
+      const [aCheck] = await pool.query<mysql.RowDataPacket[]>(
+        `SELECT id FROM allowed_domains WHERE LOWER(domain) = ? AND active = 1`,
+        [aDomain]
+      );
+      if (aCheck.length === 0) {
+        res.status(400).json({ error: `Alias domain @${aDomain} is not an active allowed Workspace domain.` });
+        return;
+      }
+    }
+
+    // Prevent duplicate accounts across BOTH primary emails and aliases
+    const conflict = await findEmailConflict([email, ...aliases]);
+    if (conflict) {
+      res.status(409).json({
+        error: `${conflict.email} is already linked to ${conflict.existingName}. One person can only have one account — add secondary addresses as aliases on their existing profile.`,
+      });
+      return;
+    }
+
+    const token = makeInviteToken();
+    const expiresAt = makeInviteExpirySql();
+
     const [insertRes] = await pool.execute<mysql.ResultSetHeader>(
-      `INSERT INTO users (primary_email, aliases_json, name, job_title, active) VALUES (?, ?, ?, ?, 1)`,
-      [email, JSON.stringify(d.aliases.map((a) => a.toLowerCase().trim())), d.name.trim(), d.job_title.trim()]
+      `INSERT INTO users (primary_email, aliases_json, name, job_title, active, status, invite_token, invite_expires_at, invited_by)
+       VALUES (?, ?, ?, ?, 1, 'INVITED', ?, ?, ?)`,
+      [email, JSON.stringify(aliases), d.name.trim(), d.job_title.trim(), token, expiresAt, req.user!.id]
     );
     const uid = insertRes.insertId;
     for (const eid of d.entity_ids) {
@@ -163,7 +244,66 @@ adminRouter.post('/users', requireAuth, requireRole('SYS_ADMIN', 'SENIOR_MGMT'),
       await pool.execute(`INSERT INTO user_roles (user_id, role) VALUES (?, ?)`, [uid, role]);
     }
 
-    res.status(201).json({ user: await loadAuthUser(uid) });
+    const inviteUrl = buildInviteUrl(req, token);
+    res.status(201).json({
+      user: await loadAuthUser(uid),
+      inviteUrl,
+      expiresAt,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Regenerate invite link for an INVITED (or DISABLED) user
+adminRouter.post('/users/:id/resend-invite', requireAuth, requireRole('SYS_ADMIN', 'SENIOR_MGMT'), async (req, res, next) => {
+  try {
+    const uid = Number(req.params.id);
+    const pool = getPool();
+    const [rows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT id, status, name, primary_email FROM users WHERE id = ?`,
+      [uid]
+    );
+    const target = rows[0];
+    if (!target) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+    if (target.status === 'ACTIVE') {
+      res.status(409).json({ error: 'This user has already accepted their invite and is active.' });
+      return;
+    }
+
+    const token = makeInviteToken();
+    const expiresAt = makeInviteExpirySql();
+    await pool.execute(
+      `UPDATE users SET status = 'INVITED', active = 1, invite_token = ?, invite_expires_at = ?, invited_by = ? WHERE id = ?`,
+      [token, expiresAt, req.user!.id, uid]
+    );
+    res.json({
+      inviteUrl: buildInviteUrl(req, token),
+      expiresAt,
+      name: String(target.name),
+      primary_email: String(target.primary_email),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Revoke a pending invite or deactivate user
+adminRouter.post('/users/:id/revoke-invite', requireAuth, requireRole('SYS_ADMIN', 'SENIOR_MGMT'), async (req, res, next) => {
+  try {
+    const uid = Number(req.params.id);
+    if (uid === req.user!.id) {
+      res.status(400).json({ error: 'You cannot revoke your own active account.' });
+      return;
+    }
+    await getPool().execute(
+      `UPDATE users SET status = 'DISABLED', active = 0, invite_token = NULL, invite_expires_at = NULL WHERE id = ?`,
+      [uid]
+    );
+    res.json({ ok: true });
   } catch (err) {
     next(err);
   }
@@ -182,6 +322,16 @@ adminRouter.patch('/users/:id', requireAuth, requireRole('SYS_ADMIN', 'SENIOR_MG
     }
     const d = parsed.data;
     const pool = getPool();
+
+    if (d.aliases) {
+      const conflict = await findEmailConflict(d.aliases, uid);
+      if (conflict) {
+        res.status(409).json({
+          error: `${conflict.email} is already linked to ${conflict.existingName}.`,
+        });
+        return;
+      }
+    }
 
     if (d.name !== undefined || d.job_title !== undefined || d.active !== undefined || d.aliases !== undefined) {
       const [rows] = await pool.query<mysql.RowDataPacket[]>(

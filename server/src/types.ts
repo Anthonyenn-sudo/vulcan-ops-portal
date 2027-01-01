@@ -4,6 +4,8 @@ export type Role = 'STAFF' | 'ADMIN' | 'GM' | 'SENIOR_MGMT' | 'FINANCE' | 'SYS_A
 
 export const ALL_ROLES: Role[] = ['STAFF', 'ADMIN', 'GM', 'SENIOR_MGMT', 'FINANCE', 'SYS_ADMIN'];
 
+export type UserStatus = 'INVITED' | 'ACTIVE' | 'DISABLED';
+
 export interface AuthUser {
   id: number;
   primary_email: string;
@@ -12,6 +14,7 @@ export interface AuthUser {
   job_title: string;
   avatar_url: string | null;
   active: boolean;
+  status: UserStatus;
   entity_ids: number[];
   entity_codes: EntityCode[];
   roles: Role[];

@@ -1,9 +1,10 @@
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { MotionConfig } from 'motion/react';
 import { AppProvider, useApp } from './context/AppContext';
 import { AppShell } from './components/AppShell';
 import { SplashLoader } from './components/SplashLoader';
 import { LoginPage } from './pages/LoginPage';
+import { InviteAcceptPage } from './pages/InviteAcceptPage';
 import { HomePage } from './pages/HomePage';
 import { AdminPage } from './pages/AdminPage';
 import { MemosPage } from './pages/MemosPage';
@@ -11,6 +12,16 @@ import { ModulePlaceholder } from './pages/ModulePlaceholder';
 
 function AppRoutes() {
   const { user, loadingAuth } = useApp();
+  const location = useLocation();
+
+  // Always allow invite acceptance links to load even when signed out
+  if (location.pathname.startsWith('/invite/')) {
+    return (
+      <Routes>
+        <Route path="/invite/:token" element={<InviteAcceptPage />} />
+      </Routes>
+    );
+  }
 
   if (loadingAuth) {
     return <SplashLoader />;

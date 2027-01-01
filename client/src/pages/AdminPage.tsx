@@ -1,17 +1,36 @@
 import { useEffect, useState } from 'react';
-import { Globe, Plus, UserPlus } from '@phosphor-icons/react';
+import {
+  ArrowsClockwise,
+  Check,
+  Copy,
+  EnvelopeSimple,
+  Globe,
+  Plus,
+  Prohibit,
+  UserPlus,
+  WhatsappLogo,
+} from '@phosphor-icons/react';
 import { useApp } from '../context/AppContext';
 import { api } from '../lib/api';
-import { hasRole, ROLE_LABELS } from '../lib/utils';
+import { formatShortDate, hasRole, ROLE_LABELS } from '../lib/utils';
 import { ALL_ROLES, type AllowedDomain, type Role, type User } from '../types';
+
+interface PendingShare {
+  name: string;
+  email: string;
+  inviteUrl: string;
+  expiresAt: string;
+}
 
 export function AdminPage() {
   const { user, entities, toast } = useApp();
   const [users, setUsers] = useState<User[]>([]);
   const [domains, setDomains] = useState<AllowedDomain[]>([]);
   const [loading, setLoading] = useState(true);
+  const [shareCard, setShareCard] = useState<PendingShare | null>(null);
+  const [copied, setCopied] = useState(false);
 
-  // Add user form
+  // Invite user form
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [jobTitle, setJobTitle] = useState('Team Member');
@@ -50,7 +69,18 @@ export function AdminPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const handleAddUser = async (e: React.FormEvent) => {
+  const copyLink = async (url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopied(true);
+      toast('Invite link copied', 'Send it via Email or WhatsApp.');
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      toast('Copy failed', url, 'info');
+    }
+  };
+
+  const handleInviteUser = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canManage) return;
     setSavingUser(true);
@@ -59,18 +89,27 @@ export function AdminPage() {
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
-      await api('/api/admin/users', {
-        method: 'POST',
-        body: JSON.stringify({
-          name: name.trim(),
-          primary_email: email.trim(),
-          job_title: jobTitle.trim() || 'Team Member',
-          aliases,
-          entity_ids: entityIds.length ? entityIds : entities.map((e) => e.id),
-          roles: roles.length ? roles : ['STAFF'],
-        }),
+      const res = await api<{ user: User; inviteUrl: string; expiresAt: string }>(
+        '/api/admin/users',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            name: name.trim(),
+            primary_email: email.trim(),
+            job_title: jobTitle.trim() || 'Team Member',
+            aliases,
+            entity_ids: entityIds.length ? entityIds : entities.map((e) => e.id),
+            roles: roles.length ? roles : ['STAFF'],
+          }),
+        }
+      );
+      setShareCard({
+        name: name.trim(),
+        email: email.trim(),
+        inviteUrl: res.inviteUrl,
+        expiresAt: res.expiresAt,
       });
-      toast('Team member added', `${email.trim()} can now sign in with Google.`);
+      toast('Invite created', `Share the single-use link with ${name.trim()}.`);
       setName('');
       setEmail('');
       setJobTitle('Team Member');
@@ -78,9 +117,38 @@ export function AdminPage() {
       setRoles(['STAFF']);
       await reload();
     } catch (err) {
-      toast('Could not add user', err instanceof Error ? err.message : undefined, 'error');
+      toast('Could not create invite', err instanceof Error ? err.message : undefined, 'error');
     } finally {
       setSavingUser(false);
+    }
+  };
+
+  const handleResendInvite = async (target: User) => {
+    try {
+      const res = await api<{ inviteUrl: string; expiresAt: string; name: string; primary_email: string }>(
+        `/api/admin/users/${target.id}/resend-invite`,
+        { method: 'POST' }
+      );
+      setShareCard({
+        name: res.name,
+        email: res.primary_email,
+        inviteUrl: res.inviteUrl,
+        expiresAt: res.expiresAt,
+      });
+      toast('Fresh invite link generated', 'Expires in 7 days.');
+      await reload();
+    } catch (err) {
+      toast('Could not resend invite', err instanceof Error ? err.message : undefined, 'error');
+    }
+  };
+
+  const handleRevoke = async (target: User) => {
+    try {
+      await api(`/api/admin/users/${target.id}/revoke-invite`, { method: 'POST' });
+      toast('Access revoked', target.name);
+      await reload();
+    } catch (err) {
+      toast('Could not revoke', err instanceof Error ? err.message : undefined, 'error');
     }
   };
 
@@ -154,29 +222,93 @@ export function AdminPage() {
     }
   };
 
+  const emailHref = (s: PendingShare) =>
+    `mailto:${encodeURIComponent(s.email)}?subject=${encodeURIComponent(
+      'You are invited to the Vulcan Group Operations Portal'
+    )}&body=${encodeURIComponent(
+      `Hi ${s.name},\n\nYou have been invited to join the Vulcan Group Unified Operations Portal.\n\nOpen this single-use link to accept and sign in with ${s.email}:\n${s.inviteUrl}\n\nThis link expires in 7 days.`
+    )}`;
+
+  const whatsappHref = (s: PendingShare) =>
+    `https://wa.me/?text=${encodeURIComponent(
+      `Hi ${s.name}, you've been invited to the Vulcan Group Operations Portal. Accept your invite using your ${s.email} Google account here: ${s.inviteUrl}`
+    )}`;
+
   return (
-    <div className="space-y-8">
+    <div className="space-y-6">
       <div className="border-b border-stone-300/80 pb-5">
         <p className="font-[var(--font-mono)] text-[11px] uppercase tracking-[0.14em] text-stone-500">
-          Module 01 · Administration
+          Invite-Only Access · Administration
         </p>
         <h1 className="mt-1 font-[var(--font-display)] text-2xl font-extrabold tracking-tight sm:text-3xl">
-          Team & Workspace Domains
+          Team Invites & Workspace Domains
         </h1>
         <p className="mt-1 text-xs text-stone-600">
-          Control who can sign in via Google Workspace, assign multiple subsidiaries, and configure approval roles.
+          1 human = 1 account. Users must accept a single-use invite link with their assigned corporate Google email before accessing the portal.
         </p>
       </div>
 
-      {/* Add Team Member Form */}
+      {/* Shareable Invite Link Banner */}
+      {shareCard && (
+        <div className="rounded-2xl border border-emerald-300 bg-emerald-50/90 p-5 shadow-sm">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <p className="font-[var(--font-mono)] text-[10px] font-bold uppercase tracking-wider text-[#065F46]">
+                Invite Ready · Expires {formatShortDate(shareCard.expiresAt)}
+              </p>
+              <p className="mt-1 font-[var(--font-display)] text-sm font-bold text-slate-900">
+                Send this single-use link to {shareCard.name} ({shareCard.email})
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShareCard(null)}
+              className="text-xs font-semibold text-slate-500 hover:text-slate-800"
+            >
+              Dismiss
+            </button>
+          </div>
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <input
+              readOnly
+              value={shareCard.inviteUrl}
+              className="min-h-[42px] flex-1 min-w-[220px] rounded-xl border border-emerald-200 bg-white px-3 font-[var(--font-mono)] text-xs text-slate-700"
+            />
+            <button
+              type="button"
+              onClick={() => copyLink(shareCard.inviteUrl)}
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-[#064E3B] px-4 text-xs font-semibold text-white hover:bg-[#053d2b]"
+            >
+              {copied ? <Check size={14} weight="bold" /> : <Copy size={14} weight="bold" />}
+              {copied ? 'Copied' : 'Copy Link'}
+            </button>
+            <a
+              href={emailHref(shareCard)}
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-emerald-300 bg-white px-3.5 text-xs font-semibold text-[#064E3B] hover:bg-emerald-100/60"
+            >
+              <EnvelopeSimple size={15} weight="bold" /> Email
+            </a>
+            <a
+              href={whatsappHref(shareCard)}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-emerald-300 bg-white px-3.5 text-xs font-semibold text-[#064E3B] hover:bg-emerald-100/60"
+            >
+              <WhatsappLogo size={16} weight="fill" /> WhatsApp
+            </a>
+          </div>
+        </div>
+      )}
+
+      {/* Invite Team Member Form */}
       {canManage && (
-        <section className="rounded-xl border border-stone-300 bg-white p-5 sm:p-6">
+        <section className="rounded-2xl border border-stone-300 bg-white p-5 sm:p-6">
           <div className="flex items-center gap-2 border-b border-stone-200 pb-3">
             <UserPlus size={18} weight="duotone" className="text-[#0B0F17]" />
-            <h2 className="font-[var(--font-display)] text-sm font-bold">Provision Team Member</h2>
+            <h2 className="font-[var(--font-display)] text-sm font-bold">Invite Team Member</h2>
           </div>
 
-          <form onSubmit={handleAddUser} className="mt-4 space-y-4">
+          <form onSubmit={handleInviteUser} className="mt-4 space-y-4">
             <div className="grid gap-3 sm:grid-cols-3">
               <div>
                 <label className="mb-1 block font-[var(--font-mono)] text-[10px] uppercase tracking-wider text-stone-500">
@@ -218,7 +350,7 @@ export function AdminPage() {
 
             <div>
               <label className="mb-1 block font-[var(--font-mono)] text-[10px] uppercase tracking-wider text-stone-500">
-                Secondary Domain Aliases (optional, comma-separated)
+                Secondary Domain Aliases (optional — prevents duplicate accounts)
               </label>
               <input
                 value={aliasesText}
@@ -291,91 +423,155 @@ export function AdminPage() {
               <button
                 type="submit"
                 disabled={savingUser}
-                className="min-h-[44px] rounded-lg bg-[#0B0F17] px-5 text-xs font-semibold text-white transition hover:bg-stone-800 disabled:opacity-50"
+                className="min-h-[44px] rounded-full bg-[#064E3B] px-6 text-xs font-semibold text-white transition hover:bg-[#053d2b] disabled:opacity-50"
               >
-                {savingUser ? 'Adding…' : 'Add Team Member'}
+                {savingUser ? 'Creating invite…' : 'Create Invite Link'}
               </button>
             </div>
           </form>
         </section>
       )}
 
-      {/* Existing Users Matrix */}
-      <section className="overflow-hidden rounded-xl border border-stone-300 bg-white">
+      {/* Existing Users & Pending Invites */}
+      <section className="overflow-hidden rounded-2xl border border-stone-300 bg-white">
         <div className="border-b border-stone-200 px-5 py-3.5">
           <h2 className="font-[var(--font-display)] text-sm font-bold">
-            Provisioned Users ({users.length})
+            Users & Pending Invites ({users.length})
           </h2>
         </div>
         {loading ? (
           <p className="p-6 text-xs text-stone-500">Loading users…</p>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[760px] text-left text-xs">
+            <table className="w-full min-w-[820px] text-left text-xs">
               <thead className="border-b border-stone-200 bg-[#F6F5F2] font-[var(--font-mono)] text-[10px] uppercase tracking-wider text-stone-500">
                 <tr>
-                  <th className="px-5 py-3">User</th>
+                  <th className="px-5 py-3">User & Status</th>
                   <th className="px-3 py-3">Entities</th>
-                  <th className="px-5 py-3">Roles</th>
+                  <th className="px-3 py-3">Roles</th>
+                  <th className="px-5 py-3 text-right">Invite Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-stone-200">
-                {users.map((u) => (
-                  <tr key={u.id}>
-                    <td className="px-5 py-3.5">
-                      <p className="font-semibold text-[#0B0F17]">{u.name}</p>
-                      <p className="font-[var(--font-mono)] text-[11px] text-stone-500">{u.primary_email}</p>
-                      {u.aliases.length > 0 && (
-                        <p className="mt-0.5 text-[10px] text-stone-400">
-                          Aliases: {u.aliases.join(', ')}
+                {users.map((u) => {
+                  const status = u.status ?? (u.active ? 'ACTIVE' : 'DISABLED');
+                  return (
+                    <tr key={u.id}>
+                      <td className="px-5 py-3.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="font-semibold text-[#0B0F17]">{u.name}</p>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider ${
+                              status === 'ACTIVE'
+                                ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+                                : status === 'INVITED'
+                                ? 'bg-amber-50 text-amber-800 ring-1 ring-amber-200'
+                                : 'bg-stone-100 text-stone-500 ring-1 ring-stone-200'
+                            }`}
+                          >
+                            {status === 'INVITED' ? 'Pending Invite' : status}
+                          </span>
+                        </div>
+                        <p className="font-[var(--font-mono)] text-[11px] text-stone-500">
+                          {u.primary_email}
                         </p>
-                      )}
-                    </td>
-                    <td className="px-3 py-3.5">
-                      <div className="flex flex-wrap gap-1.5">
-                        {entities.map((ent) => {
-                          const active = u.entity_ids.includes(ent.id);
-                          return (
+                        {u.aliases.length > 0 && (
+                          <p className="mt-0.5 text-[10px] text-stone-400">
+                            Aliases: {u.aliases.join(', ')}
+                          </p>
+                        )}
+                      </td>
+                      <td className="px-3 py-3.5">
+                        <div className="flex flex-wrap gap-1.5">
+                          {entities.map((ent) => {
+                            const active = u.entity_ids.includes(ent.id);
+                            return (
+                              <button
+                                key={ent.id}
+                                type="button"
+                                disabled={!canManage}
+                                onClick={() => toggleUserEntity(u, ent.id)}
+                                className={`rounded px-2 py-1 font-[var(--font-mono)] text-[10px] font-bold transition ${
+                                  active
+                                    ? 'text-white'
+                                    : 'border border-stone-200 text-stone-400 hover:bg-stone-100'
+                                }`}
+                                style={active ? { backgroundColor: ent.accent_hex } : undefined}
+                              >
+                                {ent.code}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </td>
+                      <td className="px-3 py-3.5">
+                        <div className="flex flex-wrap gap-1.5">
+                          {ALL_ROLES.map((r) => {
+                            const active = u.roles.includes(r);
+                            return (
+                              <button
+                                key={r}
+                                type="button"
+                                disabled={!canManage}
+                                onClick={() => toggleUserRole(u, r)}
+                                className={`rounded px-2.5 py-1 text-[10px] font-semibold transition ${
+                                  active
+                                    ? 'bg-[#0B0F17] text-white'
+                                    : 'border border-stone-200 text-stone-500 hover:bg-stone-100'
+                                }`}
+                              >
+                                {ROLE_LABELS[r]}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </td>
+                      <td className="px-5 py-3.5 text-right">
+                        {canManage && status === 'INVITED' && (
+                          <div className="inline-flex items-center gap-1.5">
+                            {u.invite_url && (
+                              <button
+                                type="button"
+                                onClick={() => copyLink(u.invite_url!)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-stone-200 px-2.5 py-1.5 text-[11px] font-semibold text-stone-700 hover:bg-stone-100"
+                              >
+                                <Copy size={12} /> Copy
+                              </button>
+                            )}
                             <button
-                              key={ent.id}
                               type="button"
-                              disabled={!canManage}
-                              onClick={() => toggleUserEntity(u, ent.id)}
-                              className={`rounded px-2 py-1 font-[var(--font-mono)] text-[10px] font-bold transition ${
-                                active ? 'text-white' : 'border border-stone-200 text-stone-400 hover:bg-stone-100'
-                              }`}
-                              style={active ? { backgroundColor: ent.accent_hex } : undefined}
+                              onClick={() => handleResendInvite(u)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-stone-200 px-2.5 py-1.5 text-[11px] font-semibold text-[#064E3B] hover:bg-emerald-50"
                             >
-                              {ent.code}
+                              <ArrowsClockwise size={12} /> Resend
                             </button>
-                          );
-                        })}
-                      </div>
-                    </td>
-                    <td className="px-5 py-3.5">
-                      <div className="flex flex-wrap gap-1.5">
-                        {ALL_ROLES.map((r) => {
-                          const active = u.roles.includes(r);
-                          return (
                             <button
-                              key={r}
                               type="button"
-                              disabled={!canManage}
-                              onClick={() => toggleUserRole(u, r)}
-                              className={`rounded px-2.5 py-1 text-[10px] font-semibold transition ${
-                                active
-                                  ? 'bg-[#0B0F17] text-white'
-                                  : 'border border-stone-200 text-stone-500 hover:bg-stone-100'
-                              }`}
+                              onClick={() => handleRevoke(u)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-rose-200 px-2.5 py-1.5 text-[11px] font-semibold text-rose-700 hover:bg-rose-50"
                             >
-                              {ROLE_LABELS[r]}
+                              <Prohibit size={12} /> Revoke
                             </button>
-                          );
-                        })}
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                          </div>
+                        )}
+                        {canManage && status === 'DISABLED' && (
+                          <button
+                            type="button"
+                            onClick={() => handleResendInvite(u)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-stone-200 px-2.5 py-1.5 text-[11px] font-semibold text-[#064E3B] hover:bg-emerald-50"
+                          >
+                            <ArrowsClockwise size={12} /> Re-invite
+                          </button>
+                        )}
+                        {status === 'ACTIVE' && (
+                          <span className="text-[11px] text-stone-400">
+                            {u.accepted_at ? `Joined ${formatShortDate(u.accepted_at)}` : 'Joined'}
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -383,7 +579,7 @@ export function AdminPage() {
       </section>
 
       {/* Allowed Domains Allowlist */}
-      <section className="rounded-xl border border-stone-300 bg-white p-5 sm:p-6">
+      <section className="rounded-2xl border border-stone-300 bg-white p-5 sm:p-6">
         <div className="flex items-center gap-2 border-b border-stone-200 pb-3">
           <Globe size={18} weight="duotone" className="text-[#1E3A8A]" />
           <h2 className="font-[var(--font-display)] text-sm font-bold">
@@ -409,9 +605,7 @@ export function AdminPage() {
                 disabled={!canManage}
                 onClick={() => toggleDomain(d)}
                 className={`min-h-[32px] rounded-md px-2.5 font-[var(--font-mono)] text-[10px] font-semibold uppercase tracking-wider ${
-                  d.active
-                    ? 'bg-[#0F766E]/10 text-[#0F766E]'
-                    : 'bg-stone-100 text-stone-500'
+                  d.active ? 'bg-[#0F766E]/10 text-[#0F766E]' : 'bg-stone-100 text-stone-500'
                 }`}
               >
                 {d.active ? 'Active' : 'Disabled'}
@@ -421,7 +615,10 @@ export function AdminPage() {
         </div>
 
         {canManage && (
-          <form onSubmit={handleAddDomain} className="mt-4 flex flex-wrap gap-2 border-t border-stone-200 pt-4">
+          <form
+            onSubmit={handleAddDomain}
+            className="mt-4 flex flex-wrap gap-2 border-t border-stone-200 pt-4"
+          >
             <input
               value={newDomain}
               onChange={(e) => setNewDomain(e.target.value)}

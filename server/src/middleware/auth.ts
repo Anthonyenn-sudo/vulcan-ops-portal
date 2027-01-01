@@ -2,7 +2,7 @@ import type { NextFunction, Request, Response } from 'express';
 import type mysql from 'mysql2/promise';
 import { config } from '../config.js';
 import { getPool } from '../db/pool.js';
-import type { AuthUser, EntityCode, Role } from '../types.js';
+import type { AuthUser, EntityCode, Role, UserStatus } from '../types.js';
 
 export function parseAliases(value: unknown): string[] {
   if (Array.isArray(value)) return value.map(String);
@@ -20,7 +20,7 @@ export function parseAliases(value: unknown): string[] {
 export async function loadAuthUser(userId: number): Promise<AuthUser | undefined> {
   const pool = getPool();
   const [rows] = await pool.query<mysql.RowDataPacket[]>(
-    `SELECT id, primary_email, aliases_json, name, job_title, avatar_url, active, last_login_at
+    `SELECT id, primary_email, aliases_json, name, job_title, avatar_url, active, status, last_login_at
      FROM users WHERE id = ?`,
     [userId]
   );
@@ -49,6 +49,7 @@ export async function loadAuthUser(userId: number): Promise<AuthUser | undefined
     job_title: String(row.job_title),
     avatar_url: row.avatar_url ? String(row.avatar_url) : null,
     active: Boolean(row.active),
+    status: (row.status ? String(row.status) : 'ACTIVE') as UserStatus,
     entity_ids: entities.map((e) => Number(e.id)),
     entity_codes: entities.map((e) => String(e.code) as EntityCode),
     roles: roles.map((r) => String(r.role) as Role),
