@@ -63,10 +63,12 @@ async function loadFullRequest(id: number): Promise<Record<string, unknown> | nu
   const [reqRows] = await pool.query<mysql.RowDataPacket[]>(
     `SELECT pr.*,
             e.code AS entity_code, e.name AS entity_name, e.accent_hex,
+            mc.name AS category_name,
             u.name AS requester_name, u.job_title AS requester_title, u.avatar_url AS requester_avatar,
             ex.name AS exec_approver_name
      FROM procurement_requests pr
      LEFT JOIN entities e ON e.id = pr.entity_id
+     LEFT JOIN memo_categories mc ON mc.id = pr.category_id
      JOIN users u ON u.id = pr.requester_id
      LEFT JOIN users ex ON ex.id = pr.exec_approver_id
      WHERE pr.id = ?`,
@@ -137,6 +139,18 @@ async function loadFullRequest(id: number): Promise<Record<string, unknown> | nu
   };
 }
 
+// GET /api/procurement/categories — active reporting categories
+procurementRouter.get('/categories', requireAuth, async (_req, res, next) => {
+  try {
+    const [rows] = await getPool().query<mysql.RowDataPacket[]>(
+      `SELECT id, name, default_cost_type, sort_order FROM memo_categories WHERE active = 1 ORDER BY sort_order ASC, name ASC`
+    );
+    res.json({ categories: rows });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // GET /api/procurement — list + real live dashboard summary stats
 procurementRouter.get('/', requireAuth, async (req, res, next) => {
   try {
@@ -145,6 +159,14 @@ procurementRouter.get('/', requireAuth, async (req, res, next) => {
       typeof req.query.entity === 'string' && req.query.entity !== 'ALL' ? req.query.entity : null;
     const statusFilter =
       typeof req.query.status === 'string' && req.query.status !== 'ALL' ? req.query.status : null;
+    const costTypeFilter =
+      typeof req.query.costType === 'string' && req.query.costType !== 'ALL'
+        ? req.query.costType
+        : null;
+    const categoryFilter =
+      typeof req.query.categoryId === 'string' && req.query.categoryId !== 'ALL'
+        ? Number(req.query.categoryId)
+        : null;
 
     const fxRate = await getFxRate(pool);
     const [rows] = await pool.query<mysql.RowDataPacket[]>(
@@ -179,6 +201,11 @@ procurementRouter.get('/', requireAuth, async (req, res, next) => {
       VNR: { count: 0, committedGhs: 0 },
       ALP: { count: 0, committedGhs: 0 },
     };
+    const byCategory: Record<string, { count: number; committedGhs: number }> = {};
+    const byCostType: Record<string, { count: number; committedGhs: number }> = {
+      OVERHEAD: { count: 0, committedGhs: 0 },
+      PROJECT: { count: 0, committedGhs: 0 },
+    };
 
     for (const it of allItems) {
       const st = String(it.status);
@@ -191,6 +218,15 @@ procurementRouter.get('/', requireAuth, async (req, res, next) => {
             (memo.currency === 'USD' ? Number(memo.fx_rate_to_ghs || fxRate) : 1)
           : 0;
       const committed = st === 'WITH_FINANCE' || st === 'PAID_CLOSED';
+      const catName = it.category_name ? String(it.category_name) : 'Uncategorized';
+      if (!byCategory[catName]) byCategory[catName] = { count: 0, committedGhs: 0 };
+      byCategory[catName].count += 1;
+      if (committed) byCategory[catName].committedGhs += amtGhs;
+      const ct = it.cost_type ? String(it.cost_type) : null;
+      if (ct && byCostType[ct]) {
+        byCostType[ct].count += 1;
+        if (committed) byCostType[ct].committedGhs += amtGhs;
+      }
       if (code && byEntity[code]) {
         byEntity[code].count += 1;
         if (committed) byEntity[code].committedGhs += amtGhs;
@@ -205,9 +241,62 @@ procurementRouter.get('/', requireAuth, async (req, res, next) => {
       }
     }
 
-    const items = entityScoped.filter((it) => !statusFilter || it.status === statusFilter);
+    const items = entityScoped.filter((it) => {
+      if (statusFilter && it.status !== statusFilter) return false;
+      if (costTypeFilter && it.cost_type !== costTypeFilter) return false;
+      if (categoryFilter && Number(it.category_id) !== categoryFilter) return false;
+      return true;
+    });
 
-    res.json({ items, fxRate, stageCounts, byEntity, totalCount: entityScoped.length });
+    res.json({
+      items,
+      fxRate,
+      stageCounts,
+      byEntity,
+      byCategory,
+      byCostType,
+      totalCount: entityScoped.length,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Allow Requester, GM, Finance, or Sys Admin to correct Cost Type / Category before closure
+procurementRouter.patch('/:id/category', requireAuth, async (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    const parsed = z
+      .object({
+        cost_type: z.enum(['OVERHEAD', 'PROJECT']),
+        category_id: z.coerce.number().int().positive(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Valid cost type and category required.' });
+      return;
+    }
+    const pool = getPool();
+    const [prRows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT requester_id FROM procurement_requests WHERE id = ?`,
+      [id]
+    );
+    if (!prRows[0]) {
+      res.status(404).json({ error: 'Request not found.' });
+      return;
+    }
+    const canEdit =
+      Number(prRows[0].requester_id) === req.user!.id ||
+      hasRole(req.user!, 'GM', 'FINANCE', 'SYS_ADMIN');
+    if (!canEdit) {
+      res.status(403).json({ error: 'Not authorized to change category.' });
+      return;
+    }
+    await pool.execute(
+      `UPDATE procurement_requests SET cost_type = ?, category_id = ? WHERE id = ?`,
+      [parsed.data.cost_type, parsed.data.category_id, id]
+    );
+    res.json({ item: await loadFullRequest(id) });
   } catch (err) {
     next(err);
   }
@@ -249,6 +338,8 @@ const createRequestSchema = z.object({
   sole_source_flag: z.boolean().default(false),
   sole_source_reason: z.string().optional(),
   requires_contract: z.boolean().default(false),
+  cost_type: z.enum(['OVERHEAD', 'PROJECT']),
+  category_id: z.coerce.number().int().positive(),
   priority: z.enum(['STANDARD', 'URGENT', 'SCHEDULED']).default('STANDARD'),
   due_date: z.string().nullable().optional(),
   quotes: z.array(quoteSchema).min(1).max(5),
@@ -290,8 +381,8 @@ procurementRouter.post('/', requireAuth, upload.array('quoteFiles', 5), async (r
       const stageDueAt = toSqlDateTime(computeStageDueAt(d.priority, d.due_date));
       const [r] = await conn.execute<mysql.ResultSetHeader>(
         `INSERT INTO procurement_requests
-         (entity_id, is_shared_split, requester_id, title, justification, sole_source_flag, sole_source_reason, requires_contract, status, priority, due_date, stage_entered_at, stage_due_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_QUOTE_SELECTION', ?, ?, ?, ?, ?, ?)`,
+         (entity_id, is_shared_split, requester_id, title, justification, sole_source_flag, sole_source_reason, requires_contract, cost_type, category_id, status, priority, due_date, stage_entered_at, stage_due_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_QUOTE_SELECTION', ?, ?, ?, ?, ?, ?)`,
         [
           d.is_shared_split ? null : d.entity_id ?? null,
           d.is_shared_split ? 1 : 0,
@@ -301,6 +392,8 @@ procurementRouter.post('/', requireAuth, upload.array('quoteFiles', 5), async (r
           d.sole_source_flag ? 1 : 0,
           d.sole_source_reason?.trim() ?? null,
           d.requires_contract ? 1 : 0,
+          d.cost_type,
+          d.category_id,
           d.priority,
           d.due_date || null,
           now,

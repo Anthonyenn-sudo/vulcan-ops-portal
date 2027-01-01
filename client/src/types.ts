@@ -98,6 +98,15 @@ export interface AuditLog {
   created_at: string;
 }
 
+export type CostType = 'OVERHEAD' | 'PROJECT';
+
+export interface MemoCategory {
+  id: number;
+  name: string;
+  default_cost_type: CostType;
+  sort_order: number;
+}
+
 export interface ProcurementRequest {
   id: number;
   entity_id: number | null;
@@ -115,6 +124,9 @@ export interface ProcurementRequest {
   sole_source_flag: boolean;
   sole_source_reason: string | null;
   requires_contract?: boolean;
+  cost_type?: CostType | null;
+  category_id?: number | null;
+  category_name?: string | null;
   status: ProcurementStatus;
   priority?: 'STANDARD' | 'URGENT' | 'SCHEDULED';
   due_date?: string | null;

@@ -25,7 +25,7 @@ import {
   hasRole,
   humanizeAction,
 } from '../lib/utils';
-import type { EntityCode, ProcurementRequest, ProcurementStatus } from '../types';
+import type { CostType, EntityCode, MemoCategory, ProcurementRequest, ProcurementStatus } from '../types';
 import { ResponsiveSheet } from '../components/ResponsiveSheet';
 
 interface ProcurementPayload {
@@ -33,6 +33,8 @@ interface ProcurementPayload {
   fxRate: number;
   stageCounts: Record<string, number>;
   byEntity: Record<string, { count: number; committedGhs: number }>;
+  byCategory?: Record<string, { count: number; committedGhs: number }>;
+  byCostType?: Record<string, { count: number; committedGhs: number }>;
   totalCount: number;
 }
 
@@ -122,8 +124,10 @@ export function MemosPage() {
   const { user, entities, entityFilter, toast } = useApp();
   const [searchParams, setSearchParams] = useSearchParams();
   const [data, setData] = useState<ProcurementPayload | null>(null);
+  const [categories, setCategories] = useState<MemoCategory[]>([]);
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
+  const [costTypeFilter, setCostTypeFilter] = useState<string>('ALL');
   const [selected, setSelected] = useState<ProcurementRequest | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -142,6 +146,8 @@ export function MemosPage() {
   // Create form states
   const [title, setTitle] = useState('');
   const [justification, setJustification] = useState('');
+  const [costType, setCostType] = useState<CostType>('OVERHEAD');
+  const [categoryId, setCategoryId] = useState<string>('');
   const [requiresContract, setRequiresContract] = useState(false);
   const [priority, setPriority] = useState<'STANDARD' | 'URGENT' | 'SCHEDULED'>('STANDARD');
   const [dueDate, setDueDate] = useState('');
@@ -162,10 +168,20 @@ export function MemosPage() {
   const load = async (silent = false) => {
     if (!silent) setLoading(true);
     try {
-      const res = await api<ProcurementPayload>(
-        `/api/procurement?entity=${entityFilter}&status=${statusFilter}`
-      );
+      const [res, catRes] = await Promise.all([
+        api<ProcurementPayload>(
+          `/api/procurement?entity=${entityFilter}&status=${statusFilter}&costType=${costTypeFilter}`
+        ),
+        categories.length
+          ? Promise.resolve({ categories })
+          : api<{ categories: MemoCategory[] }>('/api/procurement/categories').catch(() => ({
+              categories: [],
+            })),
+      ]);
       setData(res);
+      if (catRes.categories.length && categories.length === 0) {
+        setCategories(catRes.categories);
+      }
       const deepId = searchParams.get('id');
       if (deepId) {
         const match = res.items.find((i) => i.id === Number(deepId));
@@ -187,7 +203,7 @@ export function MemosPage() {
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [entityFilter, statusFilter, searchParams.get('id')]);
+  }, [entityFilter, statusFilter, costTypeFilter, searchParams.get('id')]);
 
   const openDetail = (item: ProcurementRequest) => {
     setSelected(item);
@@ -215,6 +231,10 @@ export function MemosPage() {
       toast('Complete vendor quotes', 'Enter vendor name and amount for each quote.', 'error');
       return;
     }
+    if (!categoryId) {
+      toast('Select a category', 'Choose a reporting category for this memo.', 'error');
+      return;
+    }
     setBusy(true);
     try {
       const fd = new FormData();
@@ -223,6 +243,8 @@ export function MemosPage() {
         JSON.stringify({
           title: title.trim(),
           justification: justification.trim() || undefined,
+          cost_type: costType,
+          category_id: Number(categoryId),
           entity_id: isSharedSplit ? null : entityId || entities[0]?.id,
           is_shared_split: isSharedSplit,
           splits: isSharedSplit
@@ -255,6 +277,8 @@ export function MemosPage() {
       setCreateOpen(false);
       setTitle('');
       setJustification('');
+      setCategoryId('');
+      setCostType('OVERHEAD');
       setRequiresContract(false);
       setPriority('STANDARD');
       setDueDate('');
@@ -499,7 +523,24 @@ export function MemosPage() {
               Live 3-quote approvals & Finance Memos across all subsidiaries.
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center rounded-full bg-slate-100 p-0.5 text-[11px] font-semibold">
+              {(['ALL', 'OVERHEAD', 'PROJECT'] as const).map((ct) => (
+                <button
+                  key={ct}
+                  type="button"
+                  onClick={() => setCostTypeFilter(ct)}
+                  className={cn(
+                    'rounded-full px-2.5 py-1 transition',
+                    costTypeFilter === ct
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-500 hover:text-slate-800'
+                  )}
+                >
+                  {ct === 'ALL' ? 'All' : ct === 'OVERHEAD' ? 'Overhead' : 'Project'}
+                </button>
+              ))}
+            </div>
             <span className="rounded-full bg-slate-100 px-3 py-1.5 font-[var(--font-mono)] text-[11px] font-medium text-slate-600 tabular-nums">
               1 USD = {(data?.fxRate ?? 15.5).toFixed(2)} GHS
             </span>
@@ -872,6 +913,11 @@ export function MemosPage() {
               <span className="rounded-full bg-slate-100 px-3 py-1 text-[11px] font-bold text-slate-800">
                 {STAGE_LABELS[selected.status] ?? selected.status}
               </span>
+              {selected.category_name && (
+                <span className="rounded-full bg-slate-100 px-2.5 py-1 text-[10px] font-bold text-slate-700">
+                  {selected.cost_type === 'PROJECT' ? 'Project' : 'Overhead'} · {selected.category_name}
+                </span>
+              )}
               {selected.priority === 'URGENT' && (
                 <span className="rounded-full bg-rose-100 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-rose-700">
                   URGENT · 4H SLA
@@ -1291,6 +1337,54 @@ export function MemosPage() {
             placeholder="Brief business justification"
             className="min-h-[44px] w-full rounded-xl border border-slate-300 px-3.5 text-sm"
           />
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block font-[var(--font-mono)] text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                Category (Required)
+              </label>
+              <select
+                required
+                value={categoryId}
+                onChange={(e) => {
+                  const id = e.target.value;
+                  setCategoryId(id);
+                  const found = categories.find((c) => String(c.id) === id);
+                  if (found) setCostType(found.default_cost_type);
+                }}
+                className="min-h-[46px] w-full rounded-xl border border-slate-300 bg-white px-3 text-sm"
+              >
+                <option value="">Select category…</option>
+                {categories.map((c) => (
+                  <option key={c.id} value={String(c.id)}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block font-[var(--font-mono)] text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                Cost Type (Required)
+              </label>
+              <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-slate-100 p-1">
+                {(['OVERHEAD', 'PROJECT'] as CostType[]).map((ct) => (
+                  <button
+                    key={ct}
+                    type="button"
+                    onClick={() => setCostType(ct)}
+                    className={cn(
+                      'min-h-[38px] rounded-lg text-xs font-semibold transition',
+                      costType === ct
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-500 hover:text-slate-800'
+                    )}
+                  >
+                    {ct === 'OVERHEAD' ? 'Overhead' : 'Project / Direct'}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
 
           <div className="grid gap-3 sm:grid-cols-2">
             <div>
