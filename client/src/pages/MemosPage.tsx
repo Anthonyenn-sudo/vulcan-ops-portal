@@ -140,6 +140,8 @@ export function MemosPage() {
   // Create form states
   const [title, setTitle] = useState('');
   const [justification, setJustification] = useState('');
+  const [priority, setPriority] = useState<'STANDARD' | 'URGENT' | 'SCHEDULED'>('STANDARD');
+  const [dueDate, setDueDate] = useState('');
   const [entityId, setEntityId] = useState<number>(entities[0]?.id ?? 1);
   const [isSharedSplit, setIsSharedSplit] = useState(false);
   const [soleSource, setSoleSource] = useState(false);
@@ -219,6 +221,8 @@ export function MemosPage() {
             : undefined,
           sole_source_flag: soleSource,
           sole_source_reason: soleSource ? soleReason.trim() : undefined,
+          priority,
+          due_date: priority === 'SCHEDULED' && dueDate ? dueDate : null,
           quoteFileIndices: activeQuotes
             .map((q, i) => (q.file ? i : -1))
             .filter((i) => i >= 0),
@@ -241,6 +245,8 @@ export function MemosPage() {
       setCreateOpen(false);
       setTitle('');
       setJustification('');
+      setPriority('STANDARD');
+      setDueDate('');
       setSoleReason('');
       setQuotes([
         { vendor_name: '', currency: 'GHS', amount: '', notes: '', file: null },
@@ -831,6 +837,26 @@ export function MemosPage() {
               <span className="rounded-full bg-slate-100 px-3 py-1 text-[11px] font-bold text-slate-800">
                 {STAGE_LABELS[selected.status] ?? selected.status}
               </span>
+              {selected.priority === 'URGENT' && (
+                <span className="rounded-full bg-rose-100 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-rose-700">
+                  URGENT · 4H SLA
+                </span>
+              )}
+              {selected.stage_due_at && !['PAID_CLOSED', 'REJECTED'].includes(selected.status) && (() => {
+                const ms = new Date(selected.stage_due_at.replace(' ', 'T') + 'Z').getTime() - Date.now();
+                const overdue = ms <= 0;
+                const hrs = Math.max(1, Math.round(Math.abs(ms) / 3_600_000));
+                return (
+                  <span
+                    className={cn(
+                      'rounded-full px-2.5 py-1 text-[10px] font-bold tabular-nums',
+                      overdue ? 'bg-rose-600 text-white' : 'bg-amber-50 text-amber-800 ring-1 ring-amber-200'
+                    )}
+                  >
+                    {overdue ? `Overdue ${hrs}h` : `SLA due in ${hrs}h`}
+                  </span>
+                );
+              })()}
               {selected.memo?.is_locked && (
                 <span className="inline-flex items-center gap-1 rounded-full bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-white">
                   <LockSimple size={12} weight="fill" /> Locked
@@ -1162,6 +1188,35 @@ export function MemosPage() {
             placeholder="Brief business justification"
             className="min-h-[44px] w-full rounded-xl border border-slate-300 px-3.5 text-sm"
           />
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block font-[var(--font-mono)] text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                Approval SLA / Priority
+              </label>
+              <select
+                value={priority}
+                onChange={(e) => setPriority(e.target.value as 'STANDARD' | 'URGENT' | 'SCHEDULED')}
+                className="min-h-[46px] w-full rounded-xl border border-slate-300 bg-white px-3 text-sm"
+              >
+                <option value="STANDARD">Standard — 24 working hrs per stage</option>
+                <option value="URGENT">Urgent — 4 working hrs per stage</option>
+                <option value="SCHEDULED">Scheduled — Custom due date</option>
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block font-[var(--font-mono)] text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                Target Due Date {priority === 'SCHEDULED' ? '(required)' : '(optional)'}
+              </label>
+              <input
+                type="date"
+                required={priority === 'SCHEDULED'}
+                value={dueDate}
+                onChange={(e) => setDueDate(e.target.value)}
+                className="min-h-[46px] w-full rounded-xl border border-slate-300 bg-white px-3 text-sm"
+              />
+            </div>
+          </div>
 
           <label className="flex cursor-pointer items-center gap-2.5 rounded-xl bg-amber-50 p-3 text-xs ring-1 ring-amber-200">
             <input

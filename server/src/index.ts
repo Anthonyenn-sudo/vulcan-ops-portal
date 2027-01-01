@@ -11,6 +11,7 @@ import { authRouter } from './routes/auth.js';
 import { adminRouter } from './routes/admin.js';
 import { procurementRouter } from './routes/procurement.js';
 import { notificationsRouter } from './routes/notifications.js';
+import { emailRouter } from './routes/email.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -66,6 +67,7 @@ app.use('/api/auth', authRouter);
 app.use('/api/admin', adminRouter);
 app.use('/api/procurement', procurementRouter);
 app.use('/api/notifications', notificationsRouter);
+app.use('/api/email', emailRouter);
 
 // Serve compiled frontend in production
 const clientDist = path.resolve(__dirname, '../../client/dist');

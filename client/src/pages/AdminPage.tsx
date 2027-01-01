@@ -22,10 +22,31 @@ interface PendingShare {
   expiresAt: string;
 }
 
+interface EmailStatus {
+  configured: boolean;
+  host: string | null;
+  port: number;
+  user: string | null;
+  from: string;
+  cronProtected: boolean;
+  recentLogs: {
+    id: number;
+    module: string;
+    reminder_type: string;
+    recipient_email: string;
+    subject: string;
+    status: string;
+    error_message: string | null;
+    created_at: string;
+  }[];
+}
+
 export function AdminPage() {
   const { user, entities, toast } = useApp();
   const [users, setUsers] = useState<User[]>([]);
   const [domains, setDomains] = useState<AllowedDomain[]>([]);
+  const [emailStatus, setEmailStatus] = useState<EmailStatus | null>(null);
+  const [emailBusy, setEmailBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [shareCard, setShareCard] = useState<PendingShare | null>(null);
   const [copied, setCopied] = useState(false);
@@ -48,12 +69,14 @@ export function AdminPage() {
   const reload = async () => {
     setLoading(true);
     try {
-      const [uRes, dRes] = await Promise.all([
+      const [uRes, dRes, eRes] = await Promise.all([
         api<{ users: User[] }>('/api/admin/users'),
         api<{ domains: AllowedDomain[] }>('/api/admin/domains'),
+        api<EmailStatus>('/api/email/status').catch(() => null),
       ]);
       setUsers(uRes.users);
       setDomains(dRes.domains);
+      if (eRes) setEmailStatus(eRes);
       if (entityIds.length === 0 && entities.length > 0) {
         setEntityIds(entities.map((e) => e.id));
       }
@@ -219,6 +242,45 @@ export function AdminPage() {
       toast(d.active ? 'Domain disabled' : 'Domain enabled', `@${d.domain}`);
     } catch (err) {
       toast('Update failed', err instanceof Error ? err.message : undefined, 'error');
+    }
+  };
+
+  const sendTestEmail = async () => {
+    setEmailBusy(true);
+    try {
+      const res = await api<{ to: string }>('/api/email/test', { method: 'POST', body: JSON.stringify({}) });
+      toast('Test email sent', `Delivered to ${res.to}`);
+      await reload();
+    } catch (err) {
+      toast('Test email failed', err instanceof Error ? err.message : undefined, 'error');
+    } finally {
+      setEmailBusy(false);
+    }
+  };
+
+  const runManualSweep = async () => {
+    setEmailBusy(true);
+    try {
+      const res = await api<{ checked: number; sent: number }>('/api/email/sweep', { method: 'POST' });
+      toast('SLA sweep completed', `Checked ${res.checked} item(s), sent ${res.sent} email(s).`);
+      await reload();
+    } catch (err) {
+      toast('SLA sweep failed', err instanceof Error ? err.message : undefined, 'error');
+    } finally {
+      setEmailBusy(false);
+    }
+  };
+
+  const runManualDigest = async () => {
+    setEmailBusy(true);
+    try {
+      const res = await api<{ usersEmailed: number; totalOpenItems: number }>('/api/email/digest', { method: 'POST' });
+      toast('Morning digest sent', `Emailed ${res.usersEmailed} user(s) about ${res.totalOpenItems} item(s).`);
+      await reload();
+    } catch (err) {
+      toast('Digest failed', err instanceof Error ? err.message : undefined, 'error');
+    } finally {
+      setEmailBusy(false);
     }
   };
 
@@ -577,6 +639,103 @@ export function AdminPage() {
           </div>
         )}
       </section>
+
+      {/* Email & SLA Reminders Engine */}
+      {canManage && emailStatus && (
+        <section className="rounded-2xl border border-stone-300 bg-white p-5 sm:p-6">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-200 pb-3">
+            <div className="flex items-center gap-2">
+              <EnvelopeSimple size={18} weight="duotone" className="text-[#065F46]" />
+              <div>
+                <h2 className="font-[var(--font-display)] text-sm font-bold">
+                  Email Notifications & SLA Reminders
+                </h2>
+                <p className="text-[11px] text-stone-500">
+                  Single Google Workspace SMTP sender · Business-hours escalation (Mon–Fri, 08:00–18:00 GMT) + 7:30 AM digest.
+                </p>
+              </div>
+            </div>
+            <span
+              className={`rounded-full px-2.5 py-1 font-[var(--font-mono)] text-[10px] font-bold uppercase tracking-wider ${
+                emailStatus.configured
+                  ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+                  : 'bg-amber-50 text-amber-800 ring-1 ring-amber-200'
+              }`}
+            >
+              {emailStatus.configured ? 'SMTP Connected' : 'Pending SMTP Env'}
+            </span>
+          </div>
+
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="space-y-0.5 text-stone-600">
+              <p>
+                Sender: <span className="font-[var(--font-mono)] font-semibold text-slate-900">{emailStatus.from}</span>
+              </p>
+              <p>
+                Host: <span className="font-[var(--font-mono)]">{emailStatus.host || 'smtp.gmail.com (not set)'}:{emailStatus.port}</span>
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={emailBusy || !emailStatus.configured}
+                onClick={sendTestEmail}
+                className="min-h-[38px] rounded-full bg-[#064E3B] px-4 text-xs font-semibold text-white disabled:opacity-50"
+              >
+                Send Test Email
+              </button>
+              <button
+                type="button"
+                disabled={emailBusy || !emailStatus.configured}
+                onClick={runManualSweep}
+                className="min-h-[38px] rounded-full border border-stone-300 bg-white px-3.5 text-xs font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-50"
+              >
+                Run SLA Check
+              </button>
+              <button
+                type="button"
+                disabled={emailBusy || !emailStatus.configured}
+                onClick={runManualDigest}
+                className="min-h-[38px] rounded-full border border-stone-300 bg-white px-3.5 text-xs font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-50"
+              >
+                Send Digest Now
+              </button>
+            </div>
+          </div>
+
+          {emailStatus.recentLogs.length > 0 && (
+            <div className="mt-4 border-t border-stone-200 pt-3">
+              <p className="mb-2 font-[var(--font-mono)] text-[10px] font-bold uppercase tracking-wider text-stone-400">
+                Recent Delivery Log
+              </p>
+              <div className="max-h-48 overflow-y-auto divide-y divide-stone-100 text-[11px]">
+                {emailStatus.recentLogs.slice(0, 10).map((log) => (
+                  <div key={log.id} className="flex items-center justify-between gap-3 py-2">
+                    <div className="min-w-0">
+                      <p className="truncate font-semibold text-slate-900">{log.subject}</p>
+                      <p className="truncate text-stone-500">
+                        {log.recipient_email} · {log.reminder_type}
+                        {log.error_message ? ` · ${log.error_message}` : ''}
+                      </p>
+                    </div>
+                    <span
+                      className={`shrink-0 rounded px-2 py-0.5 font-[var(--font-mono)] text-[9px] font-bold ${
+                        log.status === 'SENT'
+                          ? 'bg-emerald-50 text-emerald-700'
+                          : log.status === 'FAILED'
+                          ? 'bg-rose-50 text-rose-700'
+                          : 'bg-stone-100 text-stone-500'
+                      }`}
+                    >
+                      {log.status}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Allowed Domains Allowlist */}
       <section className="rounded-2xl border border-stone-300 bg-white p-5 sm:p-6">

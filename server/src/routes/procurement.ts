@@ -8,6 +8,8 @@ import { config } from '../config.js';
 import { getPool } from '../db/pool.js';
 import { hasRole, requireAuth } from '../middleware/auth.js';
 import { generateFinanceMemoPdf } from '../services/pdf.js';
+import { computeStageDueAt, toSqlDateTime } from '../services/sla.js';
+import { notifyProcurementStageChange } from '../services/mailer.js';
 
 export const procurementRouter = Router();
 
@@ -237,6 +239,8 @@ const createRequestSchema = z.object({
     .optional(),
   sole_source_flag: z.boolean().default(false),
   sole_source_reason: z.string().optional(),
+  priority: z.enum(['STANDARD', 'URGENT', 'SCHEDULED']).default('STANDARD'),
+  due_date: z.string().nullable().optional(),
   quotes: z.array(quoteSchema).min(1).max(5),
 });
 
@@ -273,10 +277,11 @@ procurementRouter.post('/', requireAuth, upload.array('quoteFiles', 5), async (r
     try {
       await conn.beginTransaction();
       const now = nowSql();
+      const stageDueAt = toSqlDateTime(computeStageDueAt(d.priority, d.due_date));
       const [r] = await conn.execute<mysql.ResultSetHeader>(
         `INSERT INTO procurement_requests
-         (entity_id, is_shared_split, requester_id, title, justification, sole_source_flag, sole_source_reason, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING_QUOTE_SELECTION', ?, ?)`,
+         (entity_id, is_shared_split, requester_id, title, justification, sole_source_flag, sole_source_reason, status, priority, due_date, stage_entered_at, stage_due_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING_QUOTE_SELECTION', ?, ?, ?, ?, ?, ?)`,
         [
           d.is_shared_split ? null : d.entity_id ?? null,
           d.is_shared_split ? 1 : 0,
@@ -285,6 +290,10 @@ procurementRouter.post('/', requireAuth, upload.array('quoteFiles', 5), async (r
           d.justification?.trim() ?? null,
           d.sole_source_flag ? 1 : 0,
           d.sole_source_reason?.trim() ?? null,
+          d.priority,
+          d.due_date || null,
+          now,
+          stageDueAt,
           now,
           now,
         ]
@@ -343,6 +352,7 @@ procurementRouter.post('/', requireAuth, upload.array('quoteFiles', 5), async (r
       conn.release();
     }
 
+    notifyProcurementStageChange(newId).catch((e) => console.error('[Notify]', e));
     res.status(201).json({ item: await loadFullRequest(newId) });
   } catch (err) {
     next(err);
@@ -378,11 +388,21 @@ procurementRouter.post('/:id/select-quote', requireAuth, async (req, res, next) 
       if (!quote) throw Object.assign(new Error('Quote not found on this request.'), { status: 404 });
 
       const now = nowSql();
+      const [prMetaRows] = await conn.query<mysql.RowDataPacket[]>(
+        `SELECT priority, due_date FROM procurement_requests WHERE id = ?`,
+        [id]
+      );
+      const nextDue = toSqlDateTime(
+        computeStageDueAt(
+          String(prMetaRows[0]?.priority || 'STANDARD'),
+          prMetaRows[0]?.due_date ? String(prMetaRows[0].due_date) : null
+        )
+      );
       const [upd] = await conn.execute<mysql.ResultSetHeader>(
         `UPDATE procurement_requests
-         SET status = 'QUOTE_SELECTED', selected_quote_id = ?, exec_approver_id = ?, exec_decided_at = ?, exec_comment = ?, updated_at = ?
+         SET status = 'QUOTE_SELECTED', selected_quote_id = ?, exec_approver_id = ?, exec_decided_at = ?, exec_comment = ?, stage_entered_at = ?, stage_due_at = ?, updated_at = ?
          WHERE id = ? AND status = 'PENDING_QUOTE_SELECTION'`,
-        [quote.id, req.user!.id, now, parsed.data.comment ?? null, now, id]
+        [quote.id, req.user!.id, now, parsed.data.comment ?? null, now, nextDue, now, id]
       );
       if (upd.affectedRows === 0) {
         throw Object.assign(new Error('Already actioned by another approver.'), { status: 409 });
@@ -434,6 +454,7 @@ procurementRouter.post('/:id/select-quote', requireAuth, async (req, res, next) 
       conn.release();
     }
 
+    notifyProcurementStageChange(id).catch((e) => console.error('[Notify]', e));
     res.json({ item: await loadFullRequest(id) });
   } catch (err) {
     next(err);
@@ -456,9 +477,9 @@ procurementRouter.post('/:id/request-new-quotes', requireAuth, async (req, res, 
     const pool = getPool();
     const now = nowSql();
     const [upd] = await pool.execute<mysql.ResultSetHeader>(
-      `UPDATE procurement_requests SET status = 'RETURNED_FOR_EDIT', exec_comment = ?, updated_at = ?
+      `UPDATE procurement_requests SET status = 'RETURNED_FOR_EDIT', exec_comment = ?, stage_entered_at = ?, stage_due_at = ?, updated_at = ?
        WHERE id = ? AND status = 'PENDING_QUOTE_SELECTION'`,
-      [comment, now, id]
+      [comment, now, toSqlDateTime(computeStageDueAt('STANDARD')), now, id]
     );
     if (upd.affectedRows === 0) {
       res.status(409).json({ error: 'Request is no longer awaiting quote selection.' });
@@ -469,6 +490,7 @@ procurementRouter.post('/:id/request-new-quotes', requireAuth, async (req, res, 
        VALUES ('PROCUREMENT', ?, ?, 'REQUESTED_NEW_QUOTES', 0, ?, ?)`,
       [id, req.user!.id, comment, now]
     );
+    notifyProcurementStageChange(id).catch((e) => console.error('[Notify]', e));
     res.json({ item: await loadFullRequest(id) });
   } catch (err) {
     next(err);
@@ -512,14 +534,15 @@ procurementRouter.post('/:id/submit-memo', requireAuth, async (req, res, next) =
       [parsed.data.payment_details, parsed.data.memo_body, parsed.data.beneficiary_name ?? null, now, id]
     );
     await pool.execute(
-      `UPDATE procurement_requests SET status = 'PENDING_GM_APPROVAL', updated_at = ? WHERE id = ?`,
-      [now, id]
+      `UPDATE procurement_requests SET status = 'PENDING_GM_APPROVAL', stage_entered_at = ?, stage_due_at = ?, updated_at = ? WHERE id = ?`,
+      [now, toSqlDateTime(computeStageDueAt('STANDARD')), now, id]
     );
     await pool.execute(
       `INSERT INTO approval_audit_logs (module, record_id, actor_id, action, is_exec_override, comment, created_at)
        VALUES ('FINANCE_MEMO', ?, ?, 'SUBMITTED_TO_GM', 0, 'Submitted Finance Memo draft for GM review.', ?)`,
       [id, req.user!.id, now]
     );
+    notifyProcurementStageChange(id).catch((e) => console.error('[Notify]', e));
     res.json({ item: await loadFullRequest(id) });
   } catch (err) {
     next(err);
@@ -595,9 +618,9 @@ procurementRouter.post('/:id/gm-decision', requireAuth, async (req, res, next) =
       });
 
       await pool.execute(
-        `UPDATE procurement_requests SET status = 'WITH_FINANCE', updated_at = ?
+        `UPDATE procurement_requests SET status = 'WITH_FINANCE', stage_entered_at = ?, stage_due_at = ?, updated_at = ?
          WHERE id = ? AND status = 'PENDING_GM_APPROVAL'`,
-        [now, id]
+        [now, toSqlDateTime(computeStageDueAt('STANDARD')), now, id]
       );
       await pool.execute(
         `UPDATE finance_memos
@@ -634,6 +657,9 @@ procurementRouter.post('/:id/gm-decision', requireAuth, async (req, res, next) =
       );
     }
 
+    if (decision !== 'REJECT') {
+      notifyProcurementStageChange(id).catch((e) => console.error('[Notify]', e));
+    }
     res.json({ item: await loadFullRequest(id) });
   } catch (err) {
     next(err);

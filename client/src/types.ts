@@ -112,6 +112,10 @@ export interface ProcurementRequest {
   sole_source_flag: boolean;
   sole_source_reason: string | null;
   status: ProcurementStatus;
+  priority?: 'STANDARD' | 'URGENT' | 'SCHEDULED';
+  due_date?: string | null;
+  stage_entered_at?: string | null;
+  stage_due_at?: string | null;
   selected_quote_id: number | null;
   exec_approver_name: string | null;
   exec_decided_at: string | null;

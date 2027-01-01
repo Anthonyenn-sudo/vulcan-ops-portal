@@ -22,6 +22,18 @@ export const config = {
     process.env.LOCAL_UPLOAD_DIR ?? path.resolve(__dirname, '../../data/uploads')
   ),
   maxUploadBytes: Number(process.env.MAX_UPLOAD_MB ?? 15) * 1024 * 1024,
+  cronSecret: process.env.CRON_SECRET ?? '',
+  smtp: {
+    host: process.env.SMTP_HOST ?? '',
+    port: Number(process.env.SMTP_PORT ?? 465),
+    secure: (process.env.SMTP_SECURE ?? 'true').toLowerCase() === 'true',
+    user: process.env.SMTP_USER ?? '',
+    pass: process.env.SMTP_PASS ?? '',
+    from: process.env.SMTP_FROM ?? process.env.SMTP_USER ?? 'Vulcan Ops Portal <portal@vulcan.com.gh>',
+  },
+  isSmtpConfigured(): boolean {
+    return Boolean(this.smtp.host && this.smtp.user && this.smtp.pass);
+  },
   sessionCookieName: process.env.SESSION_COOKIE_NAME ?? 'vulcan_session',
   sessionMaxAgeMs: 1000 * 60 * 60 * 24 * 7, // 7 days
   googleClientId: process.env.GOOGLE_CLIENT_ID || DEFAULT_GOOGLE_CLIENT_ID,
