@@ -136,10 +136,13 @@ export function MemosPage() {
   const [memoBody, setMemoBody] = useState('');
   const [paymentRef, setPaymentRef] = useState('');
   const [receiptFile, setReceiptFile] = useState<File | null>(null);
+  const [contractFile, setContractFile] = useState<File | null>(null);
+  const [execRequireContract, setExecRequireContract] = useState(false);
 
   // Create form states
   const [title, setTitle] = useState('');
   const [justification, setJustification] = useState('');
+  const [requiresContract, setRequiresContract] = useState(false);
   const [priority, setPriority] = useState<'STANDARD' | 'URGENT' | 'SCHEDULED'>('STANDARD');
   const [dueDate, setDueDate] = useState('');
   const [entityId, setEntityId] = useState<number>(entities[0]?.id ?? 1);
@@ -195,6 +198,8 @@ export function MemosPage() {
     setMemoBody(item.memo?.memo_body ?? '');
     setPaymentRef('');
     setReceiptFile(null);
+    setContractFile(null);
+    setExecRequireContract(Boolean(item.requires_contract));
   };
 
   const handleQuoteFile = async (idx: number, file: File | null) => {
@@ -225,6 +230,7 @@ export function MemosPage() {
             : undefined,
           sole_source_flag: soleSource,
           sole_source_reason: soleSource ? soleReason.trim() : undefined,
+          requires_contract: requiresContract,
           priority,
           due_date: priority === 'SCHEDULED' && dueDate ? dueDate : null,
           quoteFileIndices: activeQuotes
@@ -249,6 +255,7 @@ export function MemosPage() {
       setCreateOpen(false);
       setTitle('');
       setJustification('');
+      setRequiresContract(false);
       setPriority('STANDARD');
       setDueDate('');
       setSoleReason('');
@@ -272,7 +279,14 @@ export function MemosPage() {
     try {
       const res = await api<{ item: ProcurementRequest }>(
         `/api/procurement/${selected.id}/select-quote`,
-        { method: 'POST', body: JSON.stringify({ quote_id: quoteId, comment: execComment }) }
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            quote_id: quoteId,
+            comment: execComment,
+            requires_contract: execRequireContract,
+          }),
+        }
       );
       toast(
         'Winning quote selected',
@@ -307,20 +321,37 @@ export function MemosPage() {
 
   const handleSubmitMemo = async () => {
     if (!selected) return;
+    if (selected.requires_contract && !contractFile && !selected.memo?.has_contract) {
+      toast(
+        'Contract required',
+        'Please attach the Service Agreement / Contract before submitting to the GM.',
+        'error'
+      );
+      return;
+    }
     setBusy(true);
     try {
+      const fd = new FormData();
+      fd.append(
+        'payload',
+        JSON.stringify({
+          beneficiary_name: beneficiaryName,
+          payment_details: paymentDetails,
+          memo_body: memoBody,
+        })
+      );
+      if (contractFile) {
+        fd.append('contract', await compressImageIfNeeded(contractFile));
+      }
       const res = await api<{ item: ProcurementRequest }>(
         `/api/procurement/${selected.id}/submit-memo`,
         {
           method: 'POST',
-          body: JSON.stringify({
-            beneficiary_name: beneficiaryName,
-            payment_details: paymentDetails,
-            memo_body: memoBody,
-          }),
+          body: fd,
         }
       );
       toast('Memo submitted to GM', 'Awaiting review and PDF lock.');
+      setContractFile(null);
       openDetail(res.item);
       await load(true);
     } catch (err) {
@@ -960,21 +991,34 @@ export function MemosPage() {
               </div>
 
               {selected.status === 'PENDING_QUOTE_SELECTION' && isExec && (
-                <div className="mt-3 flex flex-wrap gap-2 rounded-2xl bg-slate-50 p-3">
-                  <input
-                    value={execComment}
-                    onChange={(e) => setExecComment(e.target.value)}
-                    placeholder="Comment (required to request new quotes)..."
-                    className="min-h-[40px] flex-1 rounded-full border border-slate-200 bg-white px-4 text-xs outline-none"
-                  />
-                  <button
-                    type="button"
-                    disabled={busy || execComment.trim().length < 4}
-                    onClick={handleRequestNewQuotes}
-                    className="min-h-[40px] rounded-full border border-rose-200 bg-white px-4 text-xs font-semibold text-rose-700 disabled:opacity-50"
-                  >
-                    Request New Quotes
-                  </button>
+                <div className="mt-3 space-y-2.5 rounded-2xl bg-slate-50 p-3">
+                  <label className="flex cursor-pointer items-center gap-2.5 rounded-xl bg-white px-3 py-2 text-xs ring-1 ring-slate-200">
+                    <input
+                      type="checkbox"
+                      checked={execRequireContract}
+                      onChange={(e) => setExecRequireContract(e.target.checked)}
+                      className="h-4 w-4 accent-[#064E3B]"
+                    />
+                    <span className="font-semibold text-slate-800">
+                      Require Contract / Service Agreement before GM approval
+                    </span>
+                  </label>
+                  <div className="flex flex-wrap gap-2">
+                    <input
+                      value={execComment}
+                      onChange={(e) => setExecComment(e.target.value)}
+                      placeholder="Comment (required to request new quotes)..."
+                      className="min-h-[40px] flex-1 rounded-full border border-slate-200 bg-white px-4 text-xs outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={busy || execComment.trim().length < 4}
+                      onClick={handleRequestNewQuotes}
+                      className="min-h-[40px] rounded-full border border-rose-200 bg-white px-4 text-xs font-semibold text-rose-700 disabled:opacity-50"
+                    >
+                      Request New Quotes
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
@@ -1017,6 +1061,31 @@ export function MemosPage() {
                         placeholder="Memo narrative..."
                         className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
                       />
+                      <label
+                        className={cn(
+                          'flex min-h-[46px] cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed px-4 text-xs font-semibold transition',
+                          selected.requires_contract && !contractFile && !selected.memo?.has_contract
+                            ? 'border-amber-400 bg-amber-50 text-amber-900'
+                            : 'border-slate-300 bg-white text-slate-700 hover:border-emerald-400'
+                        )}
+                      >
+                        <Camera size={16} />
+                        <span className="truncate">
+                          {contractFile
+                            ? contractFile.name
+                            : selected.memo?.has_contract
+                            ? `Contract attached (${selected.memo.contract_file_name}) — tap to replace`
+                            : selected.requires_contract
+                            ? 'Attach Contract / Service Agreement (Required)'
+                            : 'Attach Contract / Service Agreement (Optional)'}
+                        </span>
+                        <input
+                          type="file"
+                          accept="application/pdf,image/*"
+                          className="hidden"
+                          onChange={(e) => setContractFile(e.target.files?.[0] ?? null)}
+                        />
+                      </label>
                       <button
                         type="button"
                         disabled={busy}
@@ -1043,6 +1112,26 @@ export function MemosPage() {
                     <p><span className="font-bold">Beneficiary:</span> {selected.memo.beneficiary_name}</p>
                     <p><span className="font-bold">Payment:</span> {selected.memo.payment_details}</p>
                     <p className="leading-relaxed"><span className="font-bold">Narrative:</span> {selected.memo.memo_body}</p>
+                    {selected.memo.has_contract && (
+                      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white px-3 py-2.5 ring-1 ring-slate-200">
+                        <div>
+                          <p className="font-[var(--font-mono)] text-[9px] font-bold uppercase tracking-wider text-slate-400">
+                            Contract / Service Agreement
+                          </p>
+                          <p className="text-xs font-semibold text-slate-900">
+                            {selected.memo.contract_file_name || 'Attached Agreement'}
+                          </p>
+                        </div>
+                        <a
+                          href={`/api/procurement/file/contract/${selected.id}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-3 py-1.5 text-[11px] font-semibold text-[#064E3B] ring-1 ring-emerald-200 hover:bg-emerald-100"
+                        >
+                          <ArrowSquareOut size={13} weight="bold" /> View Contract
+                        </a>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -1221,6 +1310,18 @@ export function MemosPage() {
               />
             </div>
           </div>
+
+          <label className="flex cursor-pointer items-center gap-2.5 rounded-xl bg-slate-50 p-3 text-xs ring-1 ring-slate-200">
+            <input
+              type="checkbox"
+              checked={requiresContract}
+              onChange={(e) => setRequiresContract(e.target.checked)}
+              className="h-4 w-4 accent-[#064E3B]"
+            />
+            <span className="font-semibold text-slate-900">
+              Requires Contract / Service Agreement (attached when drafting memo)
+            </span>
+          </label>
 
           <label className="flex cursor-pointer items-center gap-2.5 rounded-xl bg-amber-50 p-3 text-xs ring-1 ring-amber-200">
             <input

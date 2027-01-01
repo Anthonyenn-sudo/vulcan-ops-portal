@@ -90,6 +90,8 @@ async function loadFullRequest(id: number): Promise<Record<string, unknown> | nu
             fm.gm_comment, fm.is_locked, fm.locked_pdf_path, fm.finance_paid_by, fm.finance_paid_at,
             fm.payment_reference, fm.receipt_file_name, fm.receipt_mime_type, fm.receipt_storage_path,
             (fm.receipt_data IS NOT NULL OR fm.receipt_storage_path IS NOT NULL) AS has_receipt,
+            fm.contract_file_name, fm.contract_mime_type, fm.contract_uploaded_at,
+            (fm.contract_data IS NOT NULL) AS has_contract,
             fm.created_at, fm.updated_at,
             gm.name AS gm_approver_name, fin.name AS finance_paid_by_name
      FROM finance_memos fm
@@ -113,6 +115,7 @@ async function loadFullRequest(id: number): Promise<Record<string, unknown> | nu
     ...row,
     is_shared_split: Boolean(row.is_shared_split),
     sole_source_flag: Boolean(row.sole_source_flag),
+    requires_contract: Boolean(row.requires_contract),
     quotes: quotes.map((q) => ({ ...q, amount: Number(q.amount), has_file: Boolean(q.has_file) })),
     splits: splits.map((s) => ({ ...s, percentage: Number(s.percentage) })),
     memo: memo
@@ -120,6 +123,7 @@ async function loadFullRequest(id: number): Promise<Record<string, unknown> | nu
           ...memo,
           is_locked: Boolean(memo.is_locked),
           has_receipt: Boolean(memo.has_receipt),
+          has_contract: Boolean(memo.has_contract),
           approved_amount: memo.approved_amount != null ? Number(memo.approved_amount) : null,
           fx_rate_to_ghs: memo.fx_rate_to_ghs != null ? Number(memo.fx_rate_to_ghs) : null,
         }
@@ -239,6 +243,7 @@ const createRequestSchema = z.object({
     .optional(),
   sole_source_flag: z.boolean().default(false),
   sole_source_reason: z.string().optional(),
+  requires_contract: z.boolean().default(false),
   priority: z.enum(['STANDARD', 'URGENT', 'SCHEDULED']).default('STANDARD'),
   due_date: z.string().nullable().optional(),
   quotes: z.array(quoteSchema).min(1).max(5),
@@ -280,8 +285,8 @@ procurementRouter.post('/', requireAuth, upload.array('quoteFiles', 5), async (r
       const stageDueAt = toSqlDateTime(computeStageDueAt(d.priority, d.due_date));
       const [r] = await conn.execute<mysql.ResultSetHeader>(
         `INSERT INTO procurement_requests
-         (entity_id, is_shared_split, requester_id, title, justification, sole_source_flag, sole_source_reason, status, priority, due_date, stage_entered_at, stage_due_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING_QUOTE_SELECTION', ?, ?, ?, ?, ?, ?)`,
+         (entity_id, is_shared_split, requester_id, title, justification, sole_source_flag, sole_source_reason, requires_contract, status, priority, due_date, stage_entered_at, stage_due_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_QUOTE_SELECTION', ?, ?, ?, ?, ?, ?)`,
         [
           d.is_shared_split ? null : d.entity_id ?? null,
           d.is_shared_split ? 1 : 0,
@@ -290,6 +295,7 @@ procurementRouter.post('/', requireAuth, upload.array('quoteFiles', 5), async (r
           d.justification?.trim() ?? null,
           d.sole_source_flag ? 1 : 0,
           d.sole_source_reason?.trim() ?? null,
+          d.requires_contract ? 1 : 0,
           d.priority,
           d.due_date || null,
           now,
@@ -370,7 +376,11 @@ procurementRouter.post('/:id/select-quote', requireAuth, async (req, res, next) 
     }
     const id = Number(req.params.id);
     const parsed = z
-      .object({ quote_id: z.number().int().positive(), comment: z.string().optional() })
+      .object({
+        quote_id: z.number().int().positive(),
+        comment: z.string().optional(),
+        requires_contract: z.boolean().optional(),
+      })
       .safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Valid quote_id required.' });
@@ -400,9 +410,21 @@ procurementRouter.post('/:id/select-quote', requireAuth, async (req, res, next) 
       );
       const [upd] = await conn.execute<mysql.ResultSetHeader>(
         `UPDATE procurement_requests
-         SET status = 'QUOTE_SELECTED', selected_quote_id = ?, exec_approver_id = ?, exec_decided_at = ?, exec_comment = ?, stage_entered_at = ?, stage_due_at = ?, updated_at = ?
+         SET status = 'QUOTE_SELECTED', selected_quote_id = ?, exec_approver_id = ?, exec_decided_at = ?, exec_comment = ?,
+             requires_contract = CASE WHEN ? = 1 THEN 1 ELSE requires_contract END,
+             stage_entered_at = ?, stage_due_at = ?, updated_at = ?
          WHERE id = ? AND status = 'PENDING_QUOTE_SELECTION'`,
-        [quote.id, req.user!.id, now, parsed.data.comment ?? null, now, nextDue, now, id]
+        [
+          quote.id,
+          req.user!.id,
+          now,
+          parsed.data.comment ?? null,
+          parsed.data.requires_contract ? 1 : 0,
+          now,
+          nextDue,
+          now,
+          id,
+        ]
       );
       if (upd.affectedRows === 0) {
         throw Object.assign(new Error('Already actioned by another approver.'), { status: 409 });
@@ -499,17 +521,18 @@ procurementRouter.post('/:id/request-new-quotes', requireAuth, async (req, res, 
   }
 });
 
-// Submit auto-drafted memo to GM
-procurementRouter.post('/:id/submit-memo', requireAuth, async (req, res, next) => {
+// Submit auto-drafted memo (+ optional/required Contract / Service Agreement) to GM
+procurementRouter.post('/:id/submit-memo', requireAuth, upload.single('contract'), async (req, res, next) => {
   try {
     const id = Number(req.params.id);
+    const raw = typeof req.body?.payload === 'string' ? JSON.parse(req.body.payload) : req.body;
     const parsed = z
       .object({
         payment_details: z.string().min(5),
         memo_body: z.string().min(10),
         beneficiary_name: z.string().min(2).optional(),
       })
-      .safeParse(req.body);
+      .safeParse(raw);
     if (!parsed.success) {
       res.status(400).json({ error: 'Payment details and memo narrative are required.' });
       return;
@@ -517,7 +540,7 @@ procurementRouter.post('/:id/submit-memo', requireAuth, async (req, res, next) =
     const pool = getPool();
     const now = nowSql();
     const [prRows] = await pool.query<mysql.RowDataPacket[]>(
-      `SELECT status, requester_id FROM procurement_requests WHERE id = ?`,
+      `SELECT status, requester_id, requires_contract FROM procurement_requests WHERE id = ?`,
       [id]
     );
     if (!prRows[0] || !['QUOTE_SELECTED', 'RETURNED_FOR_EDIT'].includes(String(prRows[0].status))) {
@@ -530,19 +553,61 @@ procurementRouter.post('/:id/submit-memo', requireAuth, async (req, res, next) =
       });
       return;
     }
-    await pool.execute(
-      `UPDATE finance_memos SET payment_details = ?, memo_body = ?, beneficiary_name = COALESCE(?, beneficiary_name), updated_at = ?
-       WHERE request_id = ? AND is_locked = 0`,
-      [parsed.data.payment_details, parsed.data.memo_body, parsed.data.beneficiary_name ?? null, now, id]
-    );
+
+    const contractFile = req.file;
+    if (prRows[0].requires_contract && !contractFile) {
+      const [fmCheck] = await pool.query<mysql.RowDataPacket[]>(
+        `SELECT (contract_data IS NOT NULL) AS has_contract FROM finance_memos WHERE request_id = ?`,
+        [id]
+      );
+      if (!fmCheck[0]?.has_contract) {
+        res.status(400).json({
+          error: 'This memo requires a Contract / Service Agreement attached before submitting to the General Manager.',
+        });
+        return;
+      }
+    }
+
+    if (contractFile) {
+      await pool.execute(
+        `UPDATE finance_memos
+         SET payment_details = ?, memo_body = ?, beneficiary_name = COALESCE(?, beneficiary_name),
+             contract_file_name = ?, contract_mime_type = ?, contract_data = ?, contract_uploaded_at = ?, updated_at = ?
+         WHERE request_id = ? AND is_locked = 0`,
+        [
+          parsed.data.payment_details,
+          parsed.data.memo_body,
+          parsed.data.beneficiary_name ?? null,
+          contractFile.originalname,
+          contractFile.mimetype,
+          contractFile.buffer,
+          now,
+          now,
+          id,
+        ]
+      );
+    } else {
+      await pool.execute(
+        `UPDATE finance_memos SET payment_details = ?, memo_body = ?, beneficiary_name = COALESCE(?, beneficiary_name), updated_at = ?
+         WHERE request_id = ? AND is_locked = 0`,
+        [parsed.data.payment_details, parsed.data.memo_body, parsed.data.beneficiary_name ?? null, now, id]
+      );
+    }
     await pool.execute(
       `UPDATE procurement_requests SET status = 'PENDING_GM_APPROVAL', stage_entered_at = ?, stage_due_at = ?, updated_at = ? WHERE id = ?`,
       [now, toSqlDateTime(computeStageDueAt('STANDARD')), now, id]
     );
     await pool.execute(
       `INSERT INTO approval_audit_logs (module, record_id, actor_id, action, is_exec_override, comment, created_at)
-       VALUES ('FINANCE_MEMO', ?, ?, 'SUBMITTED_TO_GM', 0, 'Submitted Finance Memo draft for GM review.', ?)`,
-      [id, req.user!.id, now]
+       VALUES ('FINANCE_MEMO', ?, ?, 'SUBMITTED_TO_GM', 0, ?, ?)`,
+      [
+        id,
+        req.user!.id,
+        contractFile
+          ? `Submitted Finance Memo + Contract (${contractFile.originalname}) for GM review.`
+          : 'Submitted Finance Memo draft for GM review.',
+        now,
+      ]
     );
     notifyProcurementStageChange(id).catch((e) => console.error('[Notify]', e));
     res.json({ item: await loadFullRequest(id) });
@@ -579,7 +644,7 @@ procurementRouter.post('/:id/gm-decision', requireAuth, async (req, res, next) =
 
     const pool = getPool();
     const now = nowSql();
-    let pdfAttachment: { filename: string; content: Buffer } | undefined;
+    const attachments: { filename: string; content: Buffer; contentType?: string }[] = [];
 
     if (decision === 'APPROVE') {
       const full = await loadFullRequest(id);
@@ -601,6 +666,7 @@ procurementRouter.post('/:id/gm-decision', requireAuth, async (req, res, next) =
         splits,
         soleSourceFlag: Boolean(full.sole_source_flag),
         soleSourceReason: full.sole_source_reason ? String(full.sole_source_reason) : null,
+        contractFileName: memoObj.contract_file_name ? String(memoObj.contract_file_name) : null,
         quotes: quotes.map((q) => ({
           ...q,
           selected: q.id === Number(full.selected_quote_id),
@@ -616,10 +682,27 @@ procurementRouter.post('/:id/gm-decision', requireAuth, async (req, res, next) =
         gmApproverName: req.user!.name,
         gmApprovedAt: now,
       });
-      pdfAttachment = {
+      attachments.push({
         filename: pdfResult.fileName,
         content: Buffer.from(pdfResult.buffer),
-      };
+        contentType: 'application/pdf',
+      });
+
+      // Attach Contract / Service Agreement PDF alongside the Official Memo PDF
+      const [cRows] = await pool.query<mysql.RowDataPacket[]>(
+        `SELECT contract_file_name, contract_mime_type, contract_data FROM finance_memos WHERE request_id = ?`,
+        [id]
+      );
+      if (cRows[0]?.contract_data) {
+        const cBuf = Buffer.from(cRows[0].contract_data);
+        if (cBuf.length > 0 && cBuf.length <= 15 * 1024 * 1024) {
+          attachments.push({
+            filename: String(cRows[0].contract_file_name || 'contract.pdf'),
+            content: cBuf,
+            contentType: String(cRows[0].contract_mime_type || 'application/pdf'),
+          });
+        }
+      }
 
       await pool.execute(
         `UPDATE procurement_requests SET status = 'WITH_FINANCE', stage_entered_at = ?, stage_due_at = ?, updated_at = ?
@@ -660,7 +743,9 @@ procurementRouter.post('/:id/gm-decision', requireAuth, async (req, res, next) =
       );
     }
 
-    notifyProcurementStageChange(id, { pdfAttachment }).catch((e) => console.error('[Notify]', e));
+    notifyProcurementStageChange(id, { attachments: attachments.length ? attachments : undefined }).catch(
+      (e) => console.error('[Notify]', e)
+    );
     res.json({ item: await loadFullRequest(id) });
   } catch (err) {
     next(err);
@@ -797,6 +882,14 @@ procurementRouter.get('/file/:kind/:id', requireAuth, async (req, res, next) => 
       fileName = rows[0]?.receipt_file_name ? String(rows[0].receipt_file_name) : 'receipt';
       mimeType = rows[0]?.receipt_mime_type ? String(rows[0].receipt_mime_type) : null;
       blobData = rows[0]?.receipt_data ? Buffer.from(rows[0].receipt_data) : null;
+    } else if (kind === 'contract') {
+      const [rows] = await pool.query<mysql.RowDataPacket[]>(
+        `SELECT contract_file_name, contract_mime_type, contract_data FROM finance_memos WHERE request_id = ?`,
+        [targetId]
+      );
+      fileName = rows[0]?.contract_file_name ? String(rows[0].contract_file_name) : 'contract.pdf';
+      mimeType = rows[0]?.contract_mime_type ? String(rows[0].contract_mime_type) : null;
+      blobData = rows[0]?.contract_data ? Buffer.from(rows[0].contract_data) : null;
     }
 
     const ext = path.extname(fileName || relPath || '').toLowerCase();

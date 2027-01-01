@@ -174,6 +174,10 @@ emailActionsRouter.get('/act/:token', async (req, res, next) => {
               <input type="hidden" name="token" value="${escapeHtml(token)}" />
               <label style="display:block;font-size:11px;font-weight:700;text-transform:uppercase;color:#64748b;margin-bottom:6px;">Optional Approval Comment</label>
               <input type="text" name="comment" placeholder="Optional note for requester..." style="width:100%;box-sizing:border-box;padding:10px 12px;border-radius:10px;border:1px solid #cbd5e1;font-size:13px;" />
+              <label style="display:flex;align-items:center;gap:8px;margin-top:12px;padding:10px 12px;border-radius:10px;background:#f8fafc;border:1px solid #e2e8f0;font-size:12px;color:#0f172a;cursor:pointer;">
+                <input type="checkbox" name="requires_contract" value="1" style="width:16px;height:16px;accent-color:#065f46;" />
+                <span><strong>Require Contract / Service Agreement</strong> before GM approval</span>
+              </label>
               <button type="submit" style="margin-top:16px;width:100%;padding:12px;border:none;border-radius:999px;background:#065f46;color:#fff;font-size:14px;font-weight:700;cursor:pointer;">
                 Confirm & Select This Quote
               </button>
@@ -219,6 +223,7 @@ emailActionsRouter.post('/execute', async (req, res, next) => {
   try {
     const token = String(req.body?.token || '').trim();
     const comment = String(req.body?.comment || '').trim();
+    const requiresContract = req.body?.requires_contract === '1' || req.body?.requires_contract === true;
     const pool = getPool();
 
     const [rows] = await pool.query<mysql.RowDataPacket[]>(
@@ -263,9 +268,11 @@ emailActionsRouter.post('/execute', async (req, res, next) => {
         );
         const [upd] = await conn.execute<mysql.ResultSetHeader>(
           `UPDATE procurement_requests
-           SET status = 'QUOTE_SELECTED', selected_quote_id = ?, exec_approver_id = ?, exec_decided_at = ?, exec_comment = ?, stage_entered_at = ?, stage_due_at = ?, updated_at = ?
+           SET status = 'QUOTE_SELECTED', selected_quote_id = ?, exec_approver_id = ?, exec_decided_at = ?, exec_comment = ?,
+               requires_contract = CASE WHEN ? = 1 THEN 1 ELSE requires_contract END,
+               stage_entered_at = ?, stage_due_at = ?, updated_at = ?
            WHERE id = ? AND status = 'PENDING_QUOTE_SELECTION'`,
-          [row.quote_id, actorId, now, comment || null, now, nextDue, now, requestId]
+          [row.quote_id, actorId, now, comment || null, requiresContract ? 1 : 0, now, nextDue, now, requestId]
         );
         if (upd.affectedRows === 0) {
           await conn.rollback();

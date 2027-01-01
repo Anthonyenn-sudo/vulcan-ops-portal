@@ -82,6 +82,9 @@ export interface FinanceMemo {
   payment_reference: string | null;
   receipt_file_name: string | null;
   has_receipt?: boolean;
+  contract_file_name?: string | null;
+  contract_uploaded_at?: string | null;
+  has_contract?: boolean;
 }
 
 export interface AuditLog {
@@ -111,6 +114,7 @@ export interface ProcurementRequest {
   justification: string | null;
   sole_source_flag: boolean;
   sole_source_reason: string | null;
+  requires_contract?: boolean;
   status: ProcurementStatus;
   priority?: 'STANDARD' | 'URGENT' | 'SCHEDULED';
   due_date?: string | null;

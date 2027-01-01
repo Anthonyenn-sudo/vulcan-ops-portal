@@ -14,6 +14,7 @@ export interface FinanceMemoPdfInput {
   splits: { code: string; name: string; percentage: number }[];
   soleSourceFlag: boolean;
   soleSourceReason?: string | null;
+  contractFileName?: string | null;
   quotes: {
     vendor_name: string;
     currency: string;
@@ -154,6 +155,9 @@ export async function generateFinanceMemoPdf(input: FinanceMemoPdfInput): Promis
     contextParts.push(
       `Locked FX: 1 USD = ${input.fxRateToGhs.toFixed(2)} GHS (${formatMoney('GHS', input.approvedAmount * input.fxRateToGhs)})`
     );
+  }
+  if (input.contractFileName) {
+    contextParts.push(`Contract: ATTACHED & APPROVED (${input.contractFileName.slice(0, 32)})`);
   }
   if (contextParts.length > 0) {
     page.drawText(contextParts.join('   |   ').slice(0, 96), { x: 42, y, size: 8.5, font, color: muted });

@@ -279,15 +279,17 @@ function stageActionLabel(status: string): string {
  */
 export async function notifyProcurementStageChange(
   requestId: number,
-  opts?: { pdfAttachment?: { filename: string; content: Buffer } }
+  opts?: {
+    attachments?: { filename: string; content: Buffer; contentType?: string }[];
+  }
 ): Promise<void> {
   const pool = getPool();
   const [rows] = await pool.query<mysql.RowDataPacket[]>(
-    `SELECT pr.id, pr.title, pr.justification, pr.sole_source_flag, pr.sole_source_reason,
+    `SELECT pr.id, pr.title, pr.justification, pr.sole_source_flag, pr.sole_source_reason, pr.requires_contract,
             pr.status, pr.priority, pr.requester_id, pr.selected_quote_id, pr.exec_comment, pr.stage_due_at,
             u.name AS requester_name, u.primary_email AS requester_email,
             e.code AS entity_code, fm.ref_code, fm.gm_comment, fm.payment_reference,
-            fm.approved_amount, fm.currency, fm.beneficiary_name
+            fm.approved_amount, fm.currency, fm.beneficiary_name, fm.contract_file_name
      FROM procurement_requests pr
      JOIN users u ON u.id = pr.requester_id
      LEFT JOIN entities e ON e.id = pr.entity_id
@@ -474,15 +476,7 @@ export async function notifyProcurementStageChange(
         to: rec.email,
         subject: `[${code}] Approved & Locked — Ready for Payment: ${pr.title}`,
         html,
-        attachments: opts?.pdfAttachment
-          ? [
-              {
-                filename: opts.pdfAttachment.filename,
-                content: opts.pdfAttachment.content,
-                contentType: 'application/pdf',
-              },
-            ]
-          : undefined,
+        attachments: opts?.attachments,
       });
     }
     return;
@@ -544,6 +538,16 @@ export async function notifyProcurementStageChange(
       { label: 'Entity / Ref', value: code },
       { label: 'Requested By', value: String(pr.requester_name) },
       { label: 'Priority', value: String(pr.priority) },
+      ...(pr.requires_contract || pr.contract_file_name
+        ? [
+            {
+              label: 'Contract',
+              value: pr.contract_file_name
+                ? `Attached (${String(pr.contract_file_name)})`
+                : 'Required before GM approval',
+            },
+          ]
+        : []),
       ...(status !== 'REJECTED' ? [{ label: 'Stage Due By', value: dueText }] : []),
     ],
     ctaLabel: 'Open Request',
