@@ -4,6 +4,7 @@ import path from 'node:path';
 import { config } from '../config.js';
 import { getPool } from '../db/pool.js';
 import { notifyProcurementStageChange, revokeRequestActionTokens } from '../services/mailer.js';
+import { renameMemoPacketFolder } from '../services/googleDrive.js';
 import { computeStageDueAt, toSqlDateTime } from '../services/sla.js';
 
 export const emailActionsRouter = Router();
@@ -258,6 +259,7 @@ emailActionsRouter.post('/execute', async (req, res, next) => {
 
     if (row.action_type === 'SELECT_QUOTE') {
       const conn = await pool.getConnection();
+      let mintedRefCode = '';
       try {
         await conn.beginTransaction();
         const nextDue = toSqlDateTime(
@@ -289,6 +291,7 @@ emailActionsRouter.post('/execute', async (req, res, next) => {
 
         const entityCode = row.is_shared_split ? 'GRP' : String(row.entity_code || 'VCH');
         const refCode = await nextRefCode(conn, entityCode);
+        mintedRefCode = refCode;
         const fxRate = row.currency === 'USD' ? await getFxRate(conn) : 1;
 
         await conn.execute(
@@ -324,6 +327,11 @@ emailActionsRouter.post('/execute', async (req, res, next) => {
         conn.release();
       }
 
+      if (mintedRefCode) {
+        renameMemoPacketFolder(requestId, mintedRefCode, String(row.title)).catch((e) =>
+          console.error('[Drive Rename]', e)
+        );
+      }
       await revokeRequestActionTokens(requestId);
       notifyProcurementStageChange(requestId).catch((e) => console.error('[Notify]', e));
 

@@ -10,6 +10,11 @@ import { hasRole, requireAuth } from '../middleware/auth.js';
 import { generateFinanceMemoPdf } from '../services/pdf.js';
 import { computeStageDueAt, toSqlDateTime } from '../services/sla.js';
 import { notifyProcurementStageChange, revokeRequestActionTokens } from '../services/mailer.js';
+import {
+  renameMemoPacketFolder,
+  syncQuotesToDrive,
+  uploadToMemoSubfolder,
+} from '../services/googleDrive.js';
 
 export const procurementRouter = Router();
 
@@ -358,6 +363,7 @@ procurementRouter.post('/', requireAuth, upload.array('quoteFiles', 5), async (r
       conn.release();
     }
 
+    syncQuotesToDrive(newId).catch((e) => console.error('[Drive Quotes]', e));
     notifyProcurementStageChange(newId).catch((e) => console.error('[Notify]', e));
     res.status(201).json({ item: await loadFullRequest(newId) });
   } catch (err) {
@@ -476,6 +482,15 @@ procurementRouter.post('/:id/select-quote', requireAuth, async (req, res, next) 
       conn.release();
     }
 
+    const [refRows] = await getPool().query<mysql.RowDataPacket[]>(
+      `SELECT fm.ref_code, pr.title FROM finance_memos fm JOIN procurement_requests pr ON pr.id = fm.request_id WHERE fm.request_id = ?`,
+      [id]
+    );
+    if (refRows[0]?.ref_code) {
+      renameMemoPacketFolder(id, String(refRows[0].ref_code), String(refRows[0].title)).catch((e) =>
+        console.error('[Drive Rename]', e)
+      );
+    }
     await revokeRequestActionTokens(id);
     notifyProcurementStageChange(id).catch((e) => console.error('[Notify]', e));
     res.json({ item: await loadFullRequest(id) });
@@ -609,6 +624,24 @@ procurementRouter.post('/:id/submit-memo', requireAuth, upload.single('contract'
         now,
       ]
     );
+    if (contractFile) {
+      uploadToMemoSubfolder({
+        requestId: id,
+        subfolder: '02_Contract',
+        fileName: contractFile.originalname,
+        mimeType: contractFile.mimetype,
+        buffer: contractFile.buffer,
+      })
+        .then(async (uploaded) => {
+          if (uploaded) {
+            await getPool().execute(
+              `UPDATE finance_memos SET contract_drive_file_id = ? WHERE request_id = ?`,
+              [uploaded.id, id]
+            );
+          }
+        })
+        .catch((e) => console.error('[Drive Contract]', e));
+    }
     notifyProcurementStageChange(id).catch((e) => console.error('[Notify]', e));
     res.json({ item: await loadFullRequest(id) });
   } catch (err) {
@@ -720,6 +753,23 @@ procurementRouter.post('/:id/gm-decision', requireAuth, async (req, res, next) =
          VALUES ('FINANCE_MEMO', ?, ?, 'GM_APPROVED_AND_LOCKED', 0, ?, ?)`,
         [id, req.user!.id, `${pdfResult.fileName} locked for Finance.`, now]
       );
+
+      uploadToMemoSubfolder({
+        requestId: id,
+        subfolder: '03_Official_Memo',
+        fileName: pdfResult.fileName,
+        mimeType: 'application/pdf',
+        buffer: Buffer.from(pdfResult.buffer),
+      })
+        .then(async (uploaded) => {
+          if (uploaded) {
+            await getPool().execute(
+              `UPDATE finance_memos SET memo_pdf_drive_file_id = ? WHERE request_id = ?`,
+              [uploaded.id, id]
+            );
+          }
+        })
+        .catch((e) => console.error('[Drive Official Memo]', e));
     } else {
       const nextStatus = decision === 'RETURN' ? 'RETURNED_FOR_EDIT' : 'REJECTED';
       await pool.execute(
@@ -845,6 +895,24 @@ procurementRouter.post('/:id/mark-paid', requireAuth, upload.single('receipt'), 
        VALUES ('FINANCE_MEMO', ?, ?, 'MARKED_PAID_CLOSED', 0, ?, ?)`,
       [id, req.user!.id, `Payment ref: ${paymentRef}`, now]
     );
+    if (file) {
+      uploadToMemoSubfolder({
+        requestId: id,
+        subfolder: '04_Payment_Receipt',
+        fileName: `Receipt_${paymentRef}_${file.originalname}`,
+        mimeType: file.mimetype,
+        buffer: file.buffer,
+      })
+        .then(async (uploaded) => {
+          if (uploaded) {
+            await getPool().execute(
+              `UPDATE finance_memos SET receipt_drive_file_id = ? WHERE request_id = ?`,
+              [uploaded.id, id]
+            );
+          }
+        })
+        .catch((e) => console.error('[Drive Receipt]', e));
+    }
     notifyProcurementStageChange(id).catch((e) => console.error('[Notify]', e));
     res.json({ item: await loadFullRequest(id) });
   } catch (err) {

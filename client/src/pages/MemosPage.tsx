@@ -897,6 +897,16 @@ export function MemosPage() {
                   <LockSimple size={12} weight="fill" /> Locked
                 </span>
               )}
+              {selected.drive_folder_url && (
+                <a
+                  href={selected.drive_folder_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full border border-slate-200 bg-white px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  <ArrowSquareOut size={15} weight="bold" /> Open in Drive
+                </a>
+              )}
               {selected.memo && (
                 <a
                   href={`/api/procurement/${selected.id}/pdf`}

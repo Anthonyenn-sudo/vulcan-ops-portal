@@ -4,6 +4,7 @@ import {
   Check,
   Copy,
   EnvelopeSimple,
+  FolderOpen,
   Globe,
   Plus,
   Prohibit,
@@ -41,11 +42,19 @@ interface EmailStatus {
   }[];
 }
 
+interface DriveStatus {
+  configured: boolean;
+  serviceAccountEmail: string | null;
+  rootFolderId: string | null;
+}
+
 export function AdminPage() {
   const { user, entities, toast } = useApp();
   const [users, setUsers] = useState<User[]>([]);
   const [domains, setDomains] = useState<AllowedDomain[]>([]);
   const [emailStatus, setEmailStatus] = useState<EmailStatus | null>(null);
+  const [driveStatus, setDriveStatus] = useState<DriveStatus | null>(null);
+  const [driveBusy, setDriveBusy] = useState(false);
   const [emailBusy, setEmailBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [shareCard, setShareCard] = useState<PendingShare | null>(null);
@@ -69,14 +78,16 @@ export function AdminPage() {
   const reload = async () => {
     setLoading(true);
     try {
-      const [uRes, dRes, eRes] = await Promise.all([
+      const [uRes, dRes, eRes, drvRes] = await Promise.all([
         api<{ users: User[] }>('/api/admin/users'),
         api<{ domains: AllowedDomain[] }>('/api/admin/domains'),
         api<EmailStatus>('/api/email/status').catch(() => null),
+        api<DriveStatus>('/api/drive/status').catch(() => null),
       ]);
       setUsers(uRes.users);
       setDomains(dRes.domains);
       if (eRes) setEmailStatus(eRes);
+      if (drvRes) setDriveStatus(drvRes);
       if (entityIds.length === 0 && entities.length > 0) {
         setEntityIds(entities.map((e) => e.id));
       }
@@ -281,6 +292,21 @@ export function AdminPage() {
       toast('SLA sweep failed', err instanceof Error ? err.message : undefined, 'error');
     } finally {
       setEmailBusy(false);
+    }
+  };
+
+  const testDrive = async () => {
+    setDriveBusy(true);
+    try {
+      const res = await api<{ ok: boolean; folderName?: string; webViewLink?: string }>(
+        '/api/drive/test',
+        { method: 'POST' }
+      );
+      toast('Google Drive connected!', `Root folder: ${res.folderName || 'Finance Memos'}`);
+    } catch (err) {
+      toast('Drive connection failed', err instanceof Error ? err.message : undefined, 'error');
+    } finally {
+      setDriveBusy(false);
     }
   };
 
@@ -747,6 +773,59 @@ export function AdminPage() {
               </div>
             </div>
           )}
+        </section>
+      )}
+
+      {/* Google Shared Drive Integration */}
+      {canManage && driveStatus && (
+        <section className="rounded-2xl border border-stone-300 bg-white p-5 sm:p-6">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-200 pb-3">
+            <div className="flex items-center gap-2">
+              <FolderOpen size={18} weight="duotone" className="text-[#1E3A8A]" />
+              <div>
+                <h2 className="font-[var(--font-display)] text-sm font-bold">
+                  Google Shared Drive Sync
+                </h2>
+                <p className="text-[11px] text-stone-500">
+                  Auto-creates Finance Memos / Year / Entity / Ref / 01_Quotes · 02_Contract · 03_Official_Memo · 04_Payment_Receipt.
+                </p>
+              </div>
+            </div>
+            <span
+              className={`rounded-full px-2.5 py-1 font-[var(--font-mono)] text-[10px] font-bold uppercase tracking-wider ${
+                driveStatus.configured
+                  ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+                  : 'bg-amber-50 text-amber-800 ring-1 ring-amber-200'
+              }`}
+            >
+              {driveStatus.configured ? 'Configured' : 'Pending Drive Env'}
+            </span>
+          </div>
+
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="space-y-0.5 text-stone-600">
+              <p>
+                Service Account:{' '}
+                <span className="font-[var(--font-mono)] font-semibold text-slate-900">
+                  {driveStatus.serviceAccountEmail || 'Not set'}
+                </span>
+              </p>
+              <p>
+                Root Folder ID:{' '}
+                <span className="font-[var(--font-mono)]">
+                  {driveStatus.rootFolderId || 'Not set'}
+                </span>
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={driveBusy || !driveStatus.configured}
+              onClick={testDrive}
+              className="min-h-[38px] rounded-full bg-[#1E3A8A] px-4 text-xs font-semibold text-white disabled:opacity-50"
+            >
+              {driveBusy ? 'Testing…' : 'Test Drive Connection'}
+            </button>
+          </div>
         </section>
       )}
 

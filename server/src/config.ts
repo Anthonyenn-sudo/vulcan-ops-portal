@@ -37,6 +37,21 @@ export const config = {
   isSmtpConfigured(): boolean {
     return Boolean(this.smtp.host && this.smtp.user && this.smtp.pass);
   },
+  drive: {
+    rootFolderId: (process.env.GOOGLE_DRIVE_ROOT_FOLDER_ID ?? '').trim(),
+    serviceAccountEmail: (process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL ?? '').trim(),
+    serviceAccountPrivateKey: (process.env.GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY ?? '')
+      .replace(/^["']|["']$/g, '')
+      .replace(/\\n/g, '\n')
+      .trim(),
+  },
+  isDriveConfigured(): boolean {
+    return Boolean(
+      this.drive.rootFolderId &&
+        this.drive.serviceAccountEmail &&
+        this.drive.serviceAccountPrivateKey
+    );
+  },
   sessionCookieName: process.env.SESSION_COOKIE_NAME ?? 'vulcan_session',
   sessionMaxAgeMs: 1000 * 60 * 60 * 24 * 7, // 7 days
   googleClientId: process.env.GOOGLE_CLIENT_ID || DEFAULT_GOOGLE_CLIENT_ID,

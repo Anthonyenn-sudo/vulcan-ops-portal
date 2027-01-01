@@ -13,6 +13,7 @@ import { procurementRouter } from './routes/procurement.js';
 import { notificationsRouter } from './routes/notifications.js';
 import { emailRouter } from './routes/email.js';
 import { emailActionsRouter } from './routes/emailActions.js';
+import { driveRouter } from './routes/drive.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -71,6 +72,7 @@ app.use('/api/procurement', procurementRouter);
 app.use('/api/notifications', notificationsRouter);
 app.use('/api/email', emailRouter);
 app.use('/api/email-actions', emailActionsRouter);
+app.use('/api/drive', driveRouter);
 
 // Serve compiled frontend in production
 const clientDist = path.resolve(__dirname, '../../client/dist');

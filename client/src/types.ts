@@ -124,6 +124,8 @@ export interface ProcurementRequest {
   exec_approver_name: string | null;
   exec_decided_at: string | null;
   exec_comment: string | null;
+  drive_folder_id?: string | null;
+  drive_folder_url?: string | null;
   created_at: string;
   quotes: VendorQuote[];
   memo: FinanceMemo | null;
