@@ -493,11 +493,17 @@ procurementRouter.post('/:id/submit-memo', requireAuth, async (req, res, next) =
     const pool = getPool();
     const now = nowSql();
     const [prRows] = await pool.query<mysql.RowDataPacket[]>(
-      `SELECT status FROM procurement_requests WHERE id = ?`,
+      `SELECT status, requester_id FROM procurement_requests WHERE id = ?`,
       [id]
     );
     if (!prRows[0] || !['QUOTE_SELECTED', 'RETURNED_FOR_EDIT'].includes(String(prRows[0].status))) {
       res.status(409).json({ error: 'Memo cannot be submitted from its current stage.' });
+      return;
+    }
+    if (Number(prRows[0].requester_id) !== req.user!.id && !hasRole(req.user!, 'SYS_ADMIN')) {
+      res.status(403).json({
+        error: 'Only the requester who initiated this procurement request can complete and submit the Finance Memo draft.',
+      });
       return;
     }
     await pool.execute(

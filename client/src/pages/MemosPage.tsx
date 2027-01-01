@@ -264,7 +264,10 @@ export function MemosPage() {
         `/api/procurement/${selected.id}/select-quote`,
         { method: 'POST', body: JSON.stringify({ quote_id: quoteId, comment: execComment }) }
       );
-      toast('Winning quote selected', `Drafted memo ${res.item.memo?.ref_code ?? ''}`);
+      toast(
+        'Winning quote selected',
+        `Draft ${res.item.memo?.ref_code ?? ''} handed back to ${res.item.requester_name} to complete.`
+      );
       openDetail(res.item);
       await load(true);
     } catch (err) {
@@ -959,36 +962,52 @@ export function MemosPage() {
                 </div>
 
                 {selected.status === 'QUOTE_SELECTED' || selected.status === 'RETURNED_FOR_EDIT' ? (
-                  <div className="space-y-3">
-                    <input
-                      value={beneficiaryName}
-                      onChange={(e) => setBeneficiaryName(e.target.value)}
-                      placeholder="Beneficiary / Payee"
-                      className="min-h-[44px] w-full rounded-xl border border-slate-300 bg-white px-3 text-sm"
-                    />
-                    <textarea
-                      rows={2}
-                      value={paymentDetails}
-                      onChange={(e) => setPaymentDetails(e.target.value)}
-                      placeholder="Bank name, account number, payment terms..."
-                      className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-                    />
-                    <textarea
-                      rows={3}
-                      value={memoBody}
-                      onChange={(e) => setMemoBody(e.target.value)}
-                      placeholder="Memo narrative..."
-                      className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-                    />
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={handleSubmitMemo}
-                      className="min-h-[48px] w-full rounded-full bg-[#064E3B] text-sm font-semibold text-white"
-                    >
-                      Submit Memo to General Manager
-                    </button>
-                  </div>
+                  selected.requester_id === user?.id || hasRole(user?.roles, 'SYS_ADMIN') ? (
+                    <div className="space-y-3">
+                      <p className="text-[11px] font-medium text-emerald-800">
+                        Winning quote selected. Complete payment details and narrative below, then submit to the General Manager.
+                      </p>
+                      <input
+                        value={beneficiaryName}
+                        onChange={(e) => setBeneficiaryName(e.target.value)}
+                        placeholder="Beneficiary / Payee"
+                        className="min-h-[44px] w-full rounded-xl border border-slate-300 bg-white px-3 text-sm"
+                      />
+                      <textarea
+                        rows={2}
+                        value={paymentDetails}
+                        onChange={(e) => setPaymentDetails(e.target.value)}
+                        placeholder="Bank name, account number, payment terms..."
+                        className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+                      />
+                      <textarea
+                        rows={3}
+                        value={memoBody}
+                        onChange={(e) => setMemoBody(e.target.value)}
+                        placeholder="Memo narrative..."
+                        className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+                      />
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={handleSubmitMemo}
+                        className="min-h-[48px] w-full rounded-full bg-[#064E3B] text-sm font-semibold text-white"
+                      >
+                        Submit Memo to General Manager
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="rounded-xl bg-white p-3.5 text-xs text-slate-600 ring-1 ring-slate-200/80">
+                      <p className="font-semibold text-slate-900">
+                        {selected.status === 'RETURNED_FOR_EDIT'
+                          ? 'Returned for revision'
+                          : 'Quote selected — awaiting memo draft'}
+                      </p>
+                      <p className="mt-1 leading-relaxed">
+                        Waiting for <span className="font-semibold text-slate-800">{selected.requester_name}</span> to complete and submit the Finance Memo draft to the General Manager.
+                      </p>
+                    </div>
+                  )
                 ) : (
                   <div className="space-y-1.5 text-xs text-slate-700">
                     <p><span className="font-bold">Beneficiary:</span> {selected.memo.beneficiary_name}</p>
