@@ -179,6 +179,10 @@ export function MemosPage() {
 
   useEffect(() => {
     load();
+    // Refresh automatically when user returns to this tab (e.g. after approving via email)
+    const onFocus = () => load(true);
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [entityFilter, statusFilter, searchParams.get('id')]);
 

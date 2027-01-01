@@ -26,6 +26,7 @@ app.use(
 );
 app.use(cookieParser());
 app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
 
 // Live health check
 app.get('/api/health', async (_req, res) => {
