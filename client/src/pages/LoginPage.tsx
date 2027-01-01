@@ -79,7 +79,13 @@ export function LoginPage() {
       .catch(() =>
         setAuthConfig({
           googleClientId: '',
-          allowedDomains: ['vulcan.com.gh', 'saahene.com', 'vnrltd.com', 'americanpaintsgh.com'],
+          allowedDomains: [
+            'vulcan.com.gh',
+            'saahene.com',
+            'vnrltd.com',
+            'americanpaintsgh.com',
+            'americanpaintsghana.com',
+          ],
         })
       );
   }, []);
@@ -287,6 +293,7 @@ export function LoginPage() {
                     'saahene.com',
                     'vnrltd.com',
                     'americanpaintsgh.com',
+                    'americanpaintsghana.com',
                   ]
                 ).map((d) => (
                   <span

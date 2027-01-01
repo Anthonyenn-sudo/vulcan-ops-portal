@@ -44,7 +44,13 @@ authRouter.get('/config', async (_req, res) => {
   if (!config.isDbConfigured()) {
     res.json({
       googleClientId: config.googleClientId,
-      allowedDomains: ['vulcan.com.gh', 'saahene.com', 'vnrltd.com', 'americanpaintsgh.com'],
+      allowedDomains: [
+        'vulcan.com.gh',
+        'saahene.com',
+        'vnrltd.com',
+        'americanpaintsgh.com',
+        'americanpaintsghana.com',
+      ],
     });
     return;
   }
@@ -60,7 +66,13 @@ authRouter.get('/config', async (_req, res) => {
   } catch {
     res.json({
       googleClientId: config.googleClientId,
-      allowedDomains: ['vulcan.com.gh', 'saahene.com', 'vnrltd.com', 'americanpaintsgh.com'],
+      allowedDomains: [
+        'vulcan.com.gh',
+        'saahene.com',
+        'vnrltd.com',
+        'americanpaintsgh.com',
+        'americanpaintsghana.com',
+      ],
     });
   }
 });

@@ -24,12 +24,15 @@ export const config = {
   maxUploadBytes: Number(process.env.MAX_UPLOAD_MB ?? 15) * 1024 * 1024,
   cronSecret: process.env.CRON_SECRET ?? '',
   smtp: {
-    host: process.env.SMTP_HOST ?? '',
+    host: process.env.SMTP_HOST ?? 'smtp.gmail.com',
     port: Number(process.env.SMTP_PORT ?? 465),
     secure: (process.env.SMTP_SECURE ?? 'true').toLowerCase() === 'true',
-    user: process.env.SMTP_USER ?? '',
+    user: process.env.SMTP_USER ?? 'buy@americanpaintsghana.com',
     pass: process.env.SMTP_PASS ?? '',
-    from: process.env.SMTP_FROM ?? process.env.SMTP_USER ?? 'Vulcan Ops Portal <portal@vulcan.com.gh>',
+    from:
+      process.env.SMTP_FROM ??
+      process.env.SMTP_USER ??
+      'Vulcan Ops Portal <buy@americanpaintsghana.com>',
   },
   isSmtpConfigured(): boolean {
     return Boolean(this.smtp.host && this.smtp.user && this.smtp.pass);
