@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { PaperPlaneRight, Sparkle, WarningCircle } from '@phosphor-icons/react';
+import { AnimatePresence, motion } from 'motion/react';
+import { PaperPlaneRight, Sparkle, WarningCircle, X } from '@phosphor-icons/react';
 import { api } from '../lib/api';
-import { ResponsiveSheet } from './ResponsiveSheet';
 
 interface ChatMessage {
   role: 'user' | 'assistant';
@@ -12,17 +12,20 @@ interface ChatMessage {
 }
 
 const GENERAL_PROMPTS = [
-  'Which memos are currently overdue and who is holding them?',
-  'Break down our committed spend by subsidiary and category.',
-  'Compare Overhead vs Project / Direct spend so far.',
+  'Which memos are overdue right now?',
+  'Spend by subsidiary & category.',
+  'Overhead vs Project spend so far.',
 ];
 
 const MEMO_PROMPTS = [
-  'Compare the 3 vendor quotes — price, delivery, and warranty.',
-  'Summarize the attached contract and flag any payment or risk clauses.',
-  'Draft a concise Finance Memo narrative for this winning quote.',
+  'Compare the 3 vendor quotes.',
+  'Summarize the attached contract.',
+  'Draft a memo narrative for this quote.',
 ];
 
+/**
+ * Compact floating AI chat modal (anchored bottom-right on desktop, compact floating card on mobile).
+ */
 export function VulcanAssistantSheet({
   open,
   onOpenChange,
@@ -81,6 +84,7 @@ export function VulcanAssistantSheet({
           history: nextHistory.slice(-6),
         }),
       });
+      setModelName(res.model);
       setMessages((prev) => [
         ...prev,
         {
@@ -107,146 +111,167 @@ export function VulcanAssistantSheet({
   const suggestions = focusRequestId ? MEMO_PROMPTS : GENERAL_PROMPTS;
 
   return (
-    <ResponsiveSheet
-      open={open}
-      onOpenChange={onOpenChange}
-      title="Vulcan AI Assistant"
-      subtitle={
-        focusTitle
-          ? `Focused on: ${focusTitle} (${modelName})`
-          : `Live database & document assistant · ${modelName}`
-      }
-      wide
-    >
-      <div className="flex h-[70vh] flex-col">
-        {configured === false && (
-          <div className="mb-3 flex items-start gap-2.5 rounded-2xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-950">
-            <WarningCircle size={18} weight="fill" className="shrink-0 text-amber-600" />
-            <div>
-              <p className="font-bold">Gemini API key not configured yet</p>
-              <p className="mt-0.5 leading-relaxed">
-                Get a key from Google AI Studio and add <code className="font-mono font-semibold">GEMINI_API_KEY</code> in Hostinger Environment Variables, then redeploy.
-              </p>
-            </div>
-          </div>
-        )}
-
-        {/* Messages Area */}
-        <div className="flex-1 space-y-3 overflow-y-auto pr-1">
-          {messages.length === 0 && (
-            <div className="flex flex-col items-center justify-center py-6 text-center">
-              <div
-                className="h-14 w-14 rounded-full shadow-[0_12px_28px_-8px_rgba(16,185,129,0.45)]"
-                style={{
-                  background:
-                    'radial-gradient(circle at 32% 28%, #a7f3d0 0%, #34d399 42%, #059669 78%, #064e3b 100%)',
-                }}
-              />
-              <p className="mt-4 font-[var(--font-display)] text-base font-bold text-slate-900">
-                Ask anything about your live memos & documents
-              </p>
-              <p className="mt-1 max-w-md text-xs text-slate-500">
-                Answers come straight from live MariaDB data{focusRequestId ? ' and this memo’s attached quote/contract files' : ''}, scoped to your role.
-              </p>
-              <div className="mt-5 flex w-full max-w-lg flex-col gap-2">
-                {suggestions.map((s) => (
-                  <button
-                    key={s}
-                    type="button"
-                    onClick={() => ask(s)}
-                    className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 transition hover:border-emerald-300 hover:bg-emerald-50/50"
-                  >
-                    <Sparkle size={14} weight="fill" className="shrink-0 text-[#059669]" />
-                    <span>{s}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {messages.map((m, i) => (
-            <div
-              key={i}
-              className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}
-            >
-              <div
-                className={`max-w-[88%] rounded-2xl px-4 py-3 text-xs leading-relaxed whitespace-pre-wrap ${
-                  m.role === 'user'
-                    ? 'bg-[#064E3B] text-white font-medium'
-                    : 'bg-slate-50 text-slate-800 ring-1 ring-slate-200/80'
-                }`}
-              >
-                {m.content}
-                {m.docsAttached ? (
-                  <p className="mt-2 text-[10px] font-medium text-emerald-700">
-                    Analyzed {m.docsAttached} attached document(s)
-                  </p>
-                ) : null}
-                {m.sources && m.sources.length > 0 && (
-                  <div className="mt-2.5 flex flex-wrap gap-1.5 border-t border-slate-200/70 pt-2">
-                    {m.sources.map((src) => (
-                      <button
-                        key={src.href + src.label}
-                        type="button"
-                        onClick={() => {
-                          onOpenChange(false);
-                          navigate(src.href);
-                        }}
-                        className="rounded-full bg-white px-2.5 py-1 text-[10px] font-semibold text-[#064E3B] ring-1 ring-slate-200 hover:bg-emerald-50"
-                      >
-                        {src.label}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-          ))}
-
-          {loading && (
-            <div className="flex justify-start">
-              <div className="rounded-2xl bg-slate-50 px-4 py-3 text-xs text-slate-500 ring-1 ring-slate-200 animate-pulse">
-                Checking live data & thinking…
-              </div>
-            </div>
-          )}
-
-          {error && (
-            <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700">
-              {error}
-            </div>
-          )}
-          <div ref={endRef} />
-        </div>
-
-        {/* Input Composer */}
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            ask(input);
-          }}
-          className="mt-3 flex items-center gap-2 border-t border-slate-200 pt-3"
+    <AnimatePresence>
+      {open && (
+        <motion.div
+          initial={{ opacity: 0, y: 18, scale: 0.95 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          exit={{ opacity: 0, y: 14, scale: 0.95 }}
+          transition={{ type: 'spring', stiffness: 360, damping: 28 }}
+          className="fixed bottom-20 right-3 left-3 z-[60] flex h-[500px] max-h-[75vh] flex-col overflow-hidden rounded-[24px] bg-white shadow-[0_24px_70px_-15px_rgba(15,23,42,0.32)] ring-1 ring-slate-200/90 sm:left-auto sm:right-5 sm:bottom-20 sm:w-[390px] lg:bottom-24 lg:right-6"
         >
-          <input
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            placeholder={
-              focusRequestId
-                ? 'Ask about this memo, quotes, or contract…'
-                : 'Ask about spend, overdue memos, vendors…'
-            }
-            className="min-h-[46px] flex-1 rounded-full border border-slate-300 bg-white px-4 text-sm outline-none focus:border-[#064E3B]"
-          />
-          <button
-            type="submit"
-            disabled={loading || !input.trim()}
-            aria-label="Send"
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[#064E3B] text-white transition hover:bg-[#053d2b] disabled:opacity-50"
+          {/* Compact Emerald Header */}
+          <div
+            className="flex items-center justify-between gap-3 px-4 py-3.5 text-white"
+            style={{
+              background: 'linear-gradient(135deg, #065f46 0%, #064e3b 100%)',
+            }}
           >
-            <PaperPlaneRight size={18} weight="fill" />
-          </button>
-        </form>
-      </div>
-    </ResponsiveSheet>
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-emerald-300/25 ring-1 ring-white/25">
+                <Sparkle size={16} weight="fill" className="text-emerald-100" />
+              </span>
+              <div className="min-w-0">
+                <p className="font-[var(--font-display)] text-sm font-bold leading-tight truncate">
+                  Vulcan AI
+                </p>
+                <p className="text-[10px] text-emerald-100/80 truncate">
+                  {focusTitle ? focusTitle : `Live data · ${modelName}`}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onOpenChange(false)}
+              aria-label="Close chat"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/15 text-white transition hover:bg-white/25"
+            >
+              <X size={16} weight="bold" />
+            </button>
+          </div>
+
+          {/* Messages */}
+          <div className="flex-1 space-y-2.5 overflow-y-auto bg-[#F8FAFC] p-3.5">
+            {configured === false && (
+              <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-[11px] text-amber-950">
+                <WarningCircle size={16} weight="fill" className="shrink-0 text-amber-600 mt-0.5" />
+                <p>
+                  Add <code className="font-mono font-semibold">GEMINI_API_KEY</code> in Hostinger Environment Variables to enable live AI answers.
+                </p>
+              </div>
+            )}
+
+            {messages.length === 0 && (
+              <div className="flex flex-col items-center py-4 text-center">
+                <div
+                  className="h-12 w-12 rounded-full shadow-[0_10px_24px_-6px_rgba(16,185,129,0.45)]"
+                  style={{
+                    background:
+                      'radial-gradient(circle at 32% 28%, #a7f3d0 0%, #34d399 42%, #059669 78%, #064e3b 100%)',
+                  }}
+                />
+                <p className="mt-3 font-[var(--font-display)] text-sm font-bold text-slate-900">
+                  How can I help?
+                </p>
+                <p className="mt-0.5 text-[11px] text-slate-500">
+                  Ask about memos, spend{focusRequestId ? ', or attached files' : ''}.
+                </p>
+                <div className="mt-4 flex w-full flex-col gap-1.5">
+                  {suggestions.map((s) => (
+                    <button
+                      key={s}
+                      type="button"
+                      onClick={() => ask(s)}
+                      className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-left text-[11px] font-medium text-slate-700 transition hover:border-emerald-300 hover:bg-emerald-50/50"
+                    >
+                      <Sparkle size={12} weight="fill" className="shrink-0 text-[#059669]" />
+                      <span>{s}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {messages.map((m, i) => (
+              <div
+                key={i}
+                className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}
+              >
+                <div
+                  className={`max-w-[88%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap ${
+                    m.role === 'user'
+                      ? 'bg-[#064E3B] text-white font-medium'
+                      : 'bg-white text-slate-800 shadow-xs ring-1 ring-slate-200/80'
+                  }`}
+                >
+                  {m.content}
+                  {m.docsAttached ? (
+                    <p className="mt-1.5 text-[10px] font-medium text-emerald-700">
+                      Read {m.docsAttached} attached file(s)
+                    </p>
+                  ) : null}
+                  {m.sources && m.sources.length > 0 && (
+                    <div className="mt-2 flex flex-wrap gap-1 border-t border-slate-100 pt-1.5">
+                      {m.sources.map((src) => (
+                        <button
+                          key={src.href + src.label}
+                          type="button"
+                          onClick={() => {
+                            onOpenChange(false);
+                            navigate(src.href);
+                          }}
+                          className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-[#064E3B] hover:bg-emerald-50"
+                        >
+                          {src.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            ))}
+
+            {loading && (
+              <div className="flex justify-start">
+                <div className="rounded-2xl bg-white px-3.5 py-2.5 text-[11px] text-slate-500 ring-1 ring-slate-200 animate-pulse">
+                  Thinking…
+                </div>
+              </div>
+            )}
+
+            {error && (
+              <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-[11px] text-rose-700">
+                {error}
+              </div>
+            )}
+            <div ref={endRef} />
+          </div>
+
+          {/* Composer */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              ask(input);
+            }}
+            className="flex items-center gap-2 border-t border-slate-200 bg-white px-3 py-2.5"
+          >
+            <input
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              placeholder="Ask Vulcan AI…"
+              className="min-h-[40px] flex-1 rounded-full border border-slate-200 bg-slate-50 px-3.5 text-xs outline-none focus:border-[#064E3B] focus:bg-white"
+            />
+            <button
+              type="submit"
+              disabled={loading || !input.trim()}
+              aria-label="Send"
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#064E3B] text-white transition hover:bg-[#053d2b] disabled:opacity-50"
+            >
+              <PaperPlaneRight size={16} weight="fill" />
+            </button>
+          </form>
+        </motion.div>
+      )}
+    </AnimatePresence>
   );
 }

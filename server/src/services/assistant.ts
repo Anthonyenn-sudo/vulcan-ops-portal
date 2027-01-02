@@ -277,9 +277,10 @@ export async function askVulcanAssistant(opts: {
 
   let usedModel = candidateModels[0];
   let res: Response | null = null;
+  let lastStatus = 404;
   let lastErrorText = '';
 
-  for (const model of candidateModels) {
+  const tryModel = async (model: string): Promise<boolean> => {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
       model
     )}:generateContent?key=${encodeURIComponent(config.gemini.apiKey)}`;
@@ -291,20 +292,26 @@ export async function askVulcanAssistant(opts: {
     if (attempt.ok) {
       res = attempt;
       usedModel = model;
-      break;
+      return true;
     }
+    lastStatus = attempt.status;
     lastErrorText = await attempt.text();
-    console.error(`[Gemini API Error] model=${model} status=${attempt.status}`, lastErrorText.slice(0, 300));
-    // Only fall back to another model on 404 (model not found/available)
-    if (attempt.status !== 404) {
+    console.error(`[Gemini API Error] model=${model} status=${attempt.status}`, lastErrorText.slice(0, 260));
+    // Retry next model on 404 (not found) or 503 (temporary high demand)
+    if (attempt.status !== 404 && attempt.status !== 503) {
       throw Object.assign(
         new Error(`Gemini API error (${attempt.status}): ${lastErrorText.slice(0, 180)}`),
         { status: 502 }
       );
     }
+    return false;
+  };
+
+  for (const model of candidateModels) {
+    if (await tryModel(model)) break;
   }
 
-  // Last resort: query Google's ListModels endpoint for this key to pick an active flash model
+  // Last resort: query ListModels and try up to 4 available flash/gemini models
   if (!res) {
     try {
       const listRes = await fetch(
@@ -318,26 +325,15 @@ export async function askVulcanAssistant(opts: {
         };
         const available = (listJson.models ?? [])
           .filter((m) => m.supportedGenerationMethods?.includes('generateContent'))
-          .map((m) => m.name.replace(/^models\//, ''));
-        const picked =
-          available.find((n) => n.includes('flash') && !n.includes('tts') && !n.includes('image')) ||
-          available.find((n) => n.startsWith('gemini-')) ||
-          available[0];
-        if (picked) {
-          const fallbackUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-            picked
-          )}:generateContent?key=${encodeURIComponent(config.gemini.apiKey)}`;
-          const fallbackRes = await fetch(fallbackUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: payloadBody,
-          });
-          if (fallbackRes.ok) {
-            res = fallbackRes;
-            usedModel = picked;
-          } else {
-            lastErrorText = await fallbackRes.text();
-          }
+          .map((m) => m.name.replace(/^models\//, ''))
+          .filter((n) => n.startsWith('gemini-') && !n.includes('tts') && !n.includes('image') && !candidateModels.includes(n));
+        const ordered = [
+          ...available.filter((n) => n.includes('flash')),
+          ...available.filter((n) => !n.includes('flash')),
+        ].slice(0, 4);
+
+        for (const model of ordered) {
+          if (await tryModel(model)) break;
         }
       }
     } catch (e) {
@@ -347,12 +343,17 @@ export async function askVulcanAssistant(opts: {
 
   if (!res) {
     throw Object.assign(
-      new Error(`Gemini API error (404): no available model found. Details: ${lastErrorText.slice(0, 180)}`),
+      new Error(
+        lastStatus === 503
+          ? 'Gemini is experiencing temporary high demand right now. Please try again in a moment.'
+          : `Gemini API error (${lastStatus}): ${lastErrorText.slice(0, 180)}`
+      ),
       { status: 502 }
     );
   }
 
-  const json = (await res.json()) as {
+  const finalRes = res as Response;
+  const json = (await finalRes.json()) as {
     candidates?: { content?: { parts?: { text?: string }[] } }[];
   };
   const answer =

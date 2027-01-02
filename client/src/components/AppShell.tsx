@@ -11,6 +11,7 @@ import {
   House,
   Receipt,
   SignOut,
+  Sparkle,
   WarningCircle,
 } from '@phosphor-icons/react';
 import { useApp } from '../context/AppContext';
@@ -19,6 +20,7 @@ import { cn, ENTITY_META, formatShortDate, getInitials, hasRole, ROLE_LABELS } f
 import type { EntityFilter } from '../types';
 import { BrandMark } from './BrandMark';
 import { ToastStack } from './Toasts';
+import { VulcanAssistantSheet } from './VulcanAssistantSheet';
 
 const NAV_ITEMS = [
   { to: '/', label: 'Home', icon: House, end: true },
@@ -46,6 +48,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const navigate = useNavigate();
 
   const [notifOpen, setNotifOpen] = useState(false);
+  const [globalAiOpen, setGlobalAiOpen] = useState(false);
   const [notifCount, setNotifCount] = useState(0);
   const [notifItems, setNotifItems] = useState<NotificationItem[]>([]);
   const [notifLoading, setNotifLoading] = useState(false);
@@ -395,6 +398,23 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       </nav>
 
+      {/* Global Floating AI Chat Bubble */}
+      <motion.button
+        type="button"
+        whileTap={{ scale: 0.92 }}
+        onClick={() => setGlobalAiOpen((v) => !v)}
+        aria-label="Open Vulcan AI Assistant"
+        title="Ask Vulcan AI"
+        className="fixed bottom-20 right-4 z-40 flex h-13 w-13 items-center justify-center rounded-full text-white shadow-[0_14px_32px_-8px_rgba(6,78,59,0.65)] ring-2 ring-white/80 lg:bottom-6 lg:right-6"
+        style={{
+          background:
+            'radial-gradient(circle at 32% 28%, #34d399 0%, #059669 48%, #064e3b 100%)',
+        }}
+      >
+        <Sparkle size={22} weight="fill" />
+      </motion.button>
+
+      <VulcanAssistantSheet open={globalAiOpen} onOpenChange={setGlobalAiOpen} />
       <ToastStack />
     </div>
   );
