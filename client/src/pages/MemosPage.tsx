@@ -134,12 +134,16 @@ export function MemosPage() {
   const [subDateRange, setSubDateRange] = useState<'ALL' | 'MONTH' | '30D' | 'QUARTER' | 'YEAR'>('ALL');
   const [subCostType, setSubCostType] = useState<'ALL' | 'OVERHEAD' | 'PROJECT'>('ALL');
   const [subCategoryId, setSubCategoryId] = useState<string>('ALL');
+  const [pendingStage, setPendingStage] = useState<
+    'ALL' | 'PENDING_QUOTE_SELECTION' | 'QUOTE_SELECTED' | 'PENDING_GM_APPROVAL' | 'WITH_FINANCE'
+  >('ALL');
+  const [pendingEntity, setPendingEntity] = useState<'ALL' | EntityCode>('ALL');
+  const [pendingCostType, setPendingCostType] = useState<'ALL' | 'OVERHEAD' | 'PROJECT'>('ALL');
   const [selected, setSelected] = useState<ProcurementRequest | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
   const [aiFocusId, setAiFocusId] = useState<number | null>(null);
   const [aiFocusTitle, setAiFocusTitle] = useState<string | null>(null);
-  const [aiInlinePrompt, setAiInlinePrompt] = useState('');
   const [aiInitialQuestion, setAiInitialQuestion] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -554,9 +558,6 @@ export function MemosPage() {
                 </button>
               ))}
             </div>
-            <span className="rounded-full bg-slate-100 px-3 py-1.5 font-[var(--font-mono)] text-[11px] font-medium text-slate-600 tabular-nums">
-              1 USD = {(data?.fxRate ?? 15.5).toFixed(2)} GHS
-            </span>
             {statusFilter !== 'ALL' && (
               <button
                 type="button"
@@ -732,83 +733,185 @@ export function MemosPage() {
         </div>
       </section>
 
-      {/* 3-COLUMN BENTO ROW (inspired by Future Events / Onboarding / Welcome Assistant) */}
-      <div className="grid gap-4 lg:grid-cols-3">
-        {/* Card 1: Priority Approvals (Yellow Spotlight + Stacked Items) */}
+      {/* 2-COLUMN BENTO ROW: Pending Actions & By Subsidiary */}
+      <div className="grid gap-4 lg:grid-cols-2">
+        {/* Card 1: Priority Approvals (Yellow Spotlight + Stacked Items + Filters) */}
         <section className="rounded-[24px] bg-white p-5 shadow-[0_10px_30px_-16px_rgba(15,23,42,0.14)] ring-1 ring-slate-200/70">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <h2 className="font-[var(--font-display)] text-lg font-bold text-slate-900">
               Pending Actions
             </h2>
             <button
               type="button"
-              onClick={() => setStatusFilter('PENDING_QUOTE_SELECTION')}
+              onClick={() => setStatusFilter(pendingStage === 'ALL' ? 'PENDING_QUOTE_SELECTION' : pendingStage)}
               className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-3 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-200"
             >
               View all <ArrowUpRight size={12} />
             </button>
           </div>
 
-          <div className="mt-4 space-y-2.5">
-            {priorityItems.length === 0 ? (
-              <div className="rounded-2xl bg-slate-50 p-6 text-center text-xs text-slate-500">
-                <CheckCircle size={26} weight="duotone" className="mx-auto text-emerald-500" />
-                <p className="mt-1.5 font-semibold text-slate-700">Queue is clear</p>
-                <p>No approvals waiting right now.</p>
-              </div>
-            ) : (
-              priorityItems.slice(0, 3).map((item, i) => {
-                const q = item.quotes.find((x) => x.id === item.selected_quote_id) ?? item.quotes[0];
-                const spotlight = i === 0;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => openDetail(item)}
-                    className={cn(
-                      'w-full rounded-2xl p-4 text-left transition active:scale-[0.98]',
-                      spotlight
-                        ? 'bg-[#FDE047] text-slate-900 shadow-sm hover:bg-[#FACC15]'
-                        : 'bg-slate-50 text-slate-900 hover:bg-slate-100'
-                    )}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <p className="text-sm font-bold leading-snug line-clamp-1">{item.title}</p>
-                      <span
-                        className={cn(
-                          'shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold',
-                          spotlight ? 'bg-white/90 text-slate-900' : 'bg-white text-slate-600'
-                        )}
-                      >
-                        {STAGE_LABELS[item.status] ?? item.status}
-                      </span>
-                    </div>
-                    <p className={cn('mt-1 text-xs', spotlight ? 'text-slate-800/80' : 'text-slate-500')}>
-                      {item.requester_name} · {item.quotes.length} quote(s)
-                    </p>
-                    <div className="mt-3 flex items-center gap-2">
-                      <span
-                        className={cn(
-                          'rounded-full px-2.5 py-1 text-[10px] font-bold tabular-nums',
-                          spotlight ? 'bg-white/80 text-slate-900' : 'bg-white text-slate-700'
-                        )}
-                      >
-                        {q ? formatMoney(q.currency, q.amount) : '—'}
-                      </span>
-                      <span
-                        className={cn(
-                          'rounded-full px-2.5 py-1 text-[10px] font-medium tabular-nums',
-                          spotlight ? 'bg-white/60 text-slate-800' : 'bg-white text-slate-500'
-                        )}
-                      >
-                        {formatShortDate(item.created_at)}
-                      </span>
-                    </div>
-                  </button>
-                );
-              })
-            )}
+          {/* Filters: Stage, Subsidiary, Memo Type */}
+          <div className="mt-3 grid grid-cols-3 gap-1.5">
+            <select
+              value={pendingStage}
+              onChange={(e) => setPendingStage(e.target.value as typeof pendingStage)}
+              aria-label="Filter pending actions by stage"
+              className="min-h-[34px] rounded-xl border border-slate-200 bg-slate-50 px-2 text-[11px] font-semibold text-slate-700 outline-none focus:border-[#064E3B]"
+            >
+              <option value="ALL">All Stages</option>
+              <option value="PENDING_QUOTE_SELECTION">Quotes</option>
+              <option value="QUOTE_SELECTED">Drafting</option>
+              <option value="PENDING_GM_APPROVAL">GM Review</option>
+              <option value="WITH_FINANCE">Finance</option>
+            </select>
+            <select
+              value={pendingEntity}
+              onChange={(e) => setPendingEntity(e.target.value as typeof pendingEntity)}
+              aria-label="Filter pending actions by subsidiary"
+              className="min-h-[34px] rounded-xl border border-slate-200 bg-slate-50 px-2 text-[11px] font-semibold text-slate-700 outline-none focus:border-[#064E3B]"
+            >
+              <option value="ALL">All Entities</option>
+              {(['VCH', 'SCL', 'VNR', 'ALP'] as EntityCode[]).map((code) => (
+                <option key={code} value={code}>
+                  {code}
+                </option>
+              ))}
+            </select>
+            <select
+              value={pendingCostType}
+              onChange={(e) => setPendingCostType(e.target.value as typeof pendingCostType)}
+              aria-label="Filter pending actions by memo type"
+              className="min-h-[34px] rounded-xl border border-slate-200 bg-slate-50 px-2 text-[11px] font-semibold text-slate-700 outline-none focus:border-[#064E3B]"
+            >
+              <option value="ALL">All Types</option>
+              <option value="OVERHEAD">Overhead</option>
+              <option value="PROJECT">Project</option>
+            </select>
           </div>
+
+          {(() => {
+            const basePending = (allMemosForStats.length > 0 ? allMemosForStats : priorityItems).filter((i) =>
+              ['PENDING_QUOTE_SELECTION', 'PENDING_GM_APPROVAL', 'WITH_FINANCE', 'QUOTE_SELECTED'].includes(
+                i.status
+              )
+            );
+            const filteredPending = basePending.filter((item) => {
+              if (pendingStage !== 'ALL' && item.status !== pendingStage) return false;
+              if (pendingCostType !== 'ALL' && item.cost_type !== pendingCostType) return false;
+              if (pendingEntity !== 'ALL') {
+                const matchesDirect = item.entity_code === pendingEntity;
+                const matchesSplit =
+                  item.is_shared_split && item.splits.some((sp) => sp.code === pendingEntity);
+                if (!matchesDirect && !matchesSplit) return false;
+              }
+              return true;
+            });
+            const hasPendingFilter =
+              pendingStage !== 'ALL' || pendingEntity !== 'ALL' || pendingCostType !== 'ALL';
+
+            return (
+              <>
+                <div className="mt-3 space-y-2.5">
+                  {filteredPending.length === 0 ? (
+                    <div className="rounded-2xl bg-slate-50 p-6 text-center text-xs text-slate-500">
+                      <CheckCircle size={26} weight="duotone" className="mx-auto text-emerald-500" />
+                      <p className="mt-1.5 font-semibold text-slate-700">
+                        {hasPendingFilter ? 'No matching pending actions' : 'Queue is clear'}
+                      </p>
+                      <p>
+                        {hasPendingFilter
+                          ? 'Try adjusting or resetting your filters.'
+                          : 'No approvals waiting right now.'}
+                      </p>
+                      {hasPendingFilter && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPendingStage('ALL');
+                            setPendingEntity('ALL');
+                            setPendingCostType('ALL');
+                          }}
+                          className="mt-2.5 rounded-full bg-white px-3 py-1 text-[11px] font-semibold text-[#064E3B] ring-1 ring-slate-200 hover:bg-slate-100"
+                        >
+                          Reset filters
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    filteredPending.slice(0, 4).map((item, i) => {
+                      const q = item.quotes.find((x) => x.id === item.selected_quote_id) ?? item.quotes[0];
+                      const spotlight = i === 0;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => openDetail(item)}
+                          className={cn(
+                            'w-full rounded-2xl p-4 text-left transition active:scale-[0.98]',
+                            spotlight
+                              ? 'bg-[#FDE047] text-slate-900 shadow-sm hover:bg-[#FACC15]'
+                              : 'bg-slate-50 text-slate-900 hover:bg-slate-100'
+                          )}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <p className="text-sm font-bold leading-snug line-clamp-1">{item.title}</p>
+                            <span
+                              className={cn(
+                                'shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold',
+                                spotlight ? 'bg-white/90 text-slate-900' : 'bg-white text-slate-600'
+                              )}
+                            >
+                              {STAGE_LABELS[item.status] ?? item.status}
+                            </span>
+                          </div>
+                          <p className={cn('mt-1 text-xs', spotlight ? 'text-slate-800/80' : 'text-slate-500')}>
+                            {item.requester_name} · {item.entity_code ?? 'Shared'} · {item.quotes.length} quote(s)
+                          </p>
+                          <div className="mt-3 flex items-center gap-2">
+                            <span
+                              className={cn(
+                                'rounded-full px-2.5 py-1 text-[10px] font-bold tabular-nums',
+                                spotlight ? 'bg-white/80 text-slate-900' : 'bg-white text-slate-700'
+                              )}
+                            >
+                              {q ? formatMoney(q.currency, q.amount) : '—'}
+                            </span>
+                            <span
+                              className={cn(
+                                'rounded-full px-2.5 py-1 text-[10px] font-medium tabular-nums',
+                                spotlight ? 'bg-white/60 text-slate-800' : 'bg-white text-slate-500'
+                              )}
+                            >
+                              {formatShortDate(item.created_at)}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+
+                {hasPendingFilter && filteredPending.length > 0 && (
+                  <div className="mt-2.5 flex items-center justify-between border-t border-slate-200 pt-2.5 text-xs">
+                    <span className="font-semibold text-slate-500">
+                      Showing {Math.min(filteredPending.length, 4)} of {filteredPending.length} matching
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPendingStage('ALL');
+                        setPendingEntity('ALL');
+                        setPendingCostType('ALL');
+                      }}
+                      className="text-[10px] font-semibold text-[#064E3B] hover:underline"
+                    >
+                      Reset
+                    </button>
+                  </div>
+                )}
+              </>
+            );
+          })()}
         </section>
 
         {/* Card 2: By Subsidiary — Filterable List View */}
@@ -988,66 +1091,6 @@ export function MemosPage() {
               </>
             );
           })()}
-        </section>
-
-        {/* Card 3: Welcome & Quick Actions Orb Card (inspired serene panel) */}
-        <section className="flex flex-col items-center justify-between rounded-[24px] bg-white p-6 text-center shadow-[0_10px_30px_-16px_rgba(15,23,42,0.14)] ring-1 ring-slate-200/70">
-          <div className="flex flex-1 flex-col items-center justify-center py-2">
-            {/* Soft Luminous Orb */}
-            <motion.div
-              animate={{ y: [0, -5, 0], scale: [1, 1.03, 1] }}
-              transition={{ duration: 4, repeat: Infinity, ease: 'easeInOut' }}
-              className="h-20 w-20 rounded-full shadow-[0_16px_36px_-8px_rgba(16,185,129,0.5)]"
-              style={{
-                background:
-                  'radial-gradient(circle at 32% 28%, #a7f3d0 0%, #34d399 42%, #059669 78%, #064e3b 100%)',
-              }}
-            />
-
-            <h2 className="mt-5 font-[var(--font-display)] text-lg font-bold text-slate-900">
-              Welcome, {user?.name.split(' ')[0]}
-            </h2>
-            <p className="mt-1 text-xs text-slate-500">
-              Ask Vulcan AI about spend, overdue memos, or vendor quotes.
-            </p>
-          </div>
-
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              setAiFocusId(null);
-              setAiFocusTitle(null);
-              setAiInitialQuestion(aiInlinePrompt.trim() || null);
-              setAiInlinePrompt('');
-              setAiOpen(true);
-            }}
-            className="mt-4 w-full space-y-2.5"
-          >
-            <input
-              value={aiInlinePrompt}
-              onChange={(e) => setAiInlinePrompt(e.target.value)}
-              placeholder="Ask Vulcan AI anything…"
-              className="min-h-[42px] w-full rounded-full border border-slate-200 bg-slate-50 px-4 text-xs outline-none focus:border-[#064E3B] focus:bg-white"
-            />
-            <div className="flex w-full flex-wrap justify-center gap-2">
-              <button
-                type="submit"
-                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full bg-[#064E3B] px-4 text-xs font-semibold text-white hover:bg-[#053d2b]"
-              >
-                <Sparkle size={14} weight="fill" /> Ask Vulcan AI
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setEntityId(entities[0]?.id ?? 1);
-                  setCreateOpen(true);
-                }}
-                className="min-h-[38px] rounded-full bg-slate-100 px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-200"
-              >
-                + New Request
-              </button>
-            </div>
-          </form>
         </section>
       </div>
 
