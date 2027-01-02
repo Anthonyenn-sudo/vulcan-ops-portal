@@ -529,80 +529,118 @@ leaveRouter.post('/', upload.single('attachment'), async (req, res, next) => {
       }
     }
 
-    // Same-subsidiary no-overlap policy:
-    // Hard-block planned leave types; warn-only for urgent/unavoidable types.
+    // Transactional overlap checks & insert so double-clicks or errors can never create duplicates
     const UNAVOIDABLE_TYPES: LeaveType[] = ['SICK', 'BEREAVEMENT', 'MATERNITY_PATERNITY'];
-    const [conflicts] = await pool.query<mysql.RowDataPacket[]>(
-      `SELECT lr.id, lr.ref_code, lr.start_date, lr.end_date, lr.status, u.name AS employee_name
-       FROM leave_requests lr
-       JOIN users u ON u.id = lr.user_id
-       WHERE lr.entity_id = ?
-         AND lr.user_id <> ?
-         AND lr.status IN ('PENDING_ADMIN', 'PENDING_EXEC', 'APPROVED')
-         AND lr.start_date <= ?
-         AND lr.end_date >= ?
-       ORDER BY lr.start_date ASC`,
-      [entityId, user.id, endDate, startDate]
-    );
-
     const isUnavoidable = UNAVOIDABLE_TYPES.includes(leaveType);
-    if (conflicts.length > 0 && !isUnavoidable) {
-      const c = conflicts[0];
-      res.status(409).json({
-        error: `These dates are blocked: ${String(c.employee_name)} (${String(c.ref_code || '')}) is already scheduled off from ${toDateOnlyString(c.start_date)} to ${toDateOnlyString(c.end_date)}. Only one colleague per subsidiary can be on planned leave at a time.`,
-      });
-      return;
-    }
-
-    const overlapNote =
-      conflicts.length > 0
-        ? ` [OVERLAP WARNING: overlaps with ${conflicts
-            .map((c) => `${String(c.employee_name)} (${toDateOnlyString(c.start_date)}→${toDateOnlyString(c.end_date)})`)
-            .join(', ')}]`
-        : '';
-
     const nowSql = toSqlDateTime(new Date());
     const dueSql = toSqlDateTime(computeStageDueAt('STANDARD'));
 
-    const [result] = await pool.execute<mysql.ResultSetHeader>(
-      `INSERT INTO leave_requests
-        (user_id, entity_id, leave_type, start_date, end_date, working_days, reason,
-         handover_user_id, handover_notes, status,
-         attachment_name, attachment_mime, attachment_data,
-         stage_entered_at, stage_due_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_ADMIN', ?, ?, ?, ?, ?)`,
-      [
-        user.id,
-        entityId,
-        leaveType,
-        startDate,
-        endDate,
-        workingDays,
-        reason,
-        handoverUserId || null,
-        handoverNotes,
-        req.file ? req.file.originalname : null,
-        req.file ? req.file.mimetype : null,
-        req.file ? req.file.buffer : null,
-        nowSql,
-        dueSql,
-      ]
-    );
+    const conn = await pool.getConnection();
+    let leaveId = 0;
+    let refCode = '';
+    try {
+      await conn.beginTransaction();
 
-    const leaveId = result.insertId;
-    const yearStr = startDate.slice(0, 4);
-    const refCode = `LV-${yearStr}-${String(leaveId).padStart(4, '0')}`;
-    await pool.execute(`UPDATE leave_requests SET ref_code = ? WHERE id = ?`, [refCode, leaveId]);
+      // 1. Self-overlap hard block (ALWAYS — a user can never book the same date twice)
+      const [selfConflicts] = await conn.query<mysql.RowDataPacket[]>(
+        `SELECT id, ref_code, start_date, end_date, status
+         FROM leave_requests
+         WHERE user_id = ?
+           AND status IN ('PENDING_ADMIN', 'PENDING_EXEC', 'APPROVED')
+           AND start_date <= ?
+           AND end_date >= ?
+         ORDER BY start_date ASC
+         FOR UPDATE`,
+        [user.id, endDate, startDate]
+      );
+      if (selfConflicts.length > 0) {
+        await conn.rollback();
+        const sc = selfConflicts[0];
+        res.status(409).json({
+          error: `You already booked these dates (${String(sc.ref_code || `LV-${sc.id}`)}: ${toDateOnlyString(sc.start_date)} to ${toDateOnlyString(sc.end_date)}). A date can only be booked once.`,
+        });
+        return;
+      }
 
-    await pool.execute(
-      `INSERT INTO approval_audit_logs (module, record_id, actor_id, action, is_exec_override, comment)
-       VALUES ('leave', ?, ?, 'SUBMITTED', 0, ?)`,
-      [
-        leaveId,
-        user.id,
-        `${LEAVE_TYPE_LABELS[leaveType]}: ${startDate} to ${endDate} (${workingDays}d)${overlapNote}`,
-      ]
-    );
+      // 2. Same-subsidiary colleague no-overlap policy:
+      // Hard-block planned leave types; warn-only for urgent/unavoidable types.
+      const [conflicts] = await conn.query<mysql.RowDataPacket[]>(
+        `SELECT lr.id, lr.ref_code, lr.start_date, lr.end_date, lr.status, u.name AS employee_name
+         FROM leave_requests lr
+         JOIN users u ON u.id = lr.user_id
+         WHERE lr.entity_id = ?
+           AND lr.user_id <> ?
+           AND lr.status IN ('PENDING_ADMIN', 'PENDING_EXEC', 'APPROVED')
+           AND lr.start_date <= ?
+           AND lr.end_date >= ?
+         ORDER BY lr.start_date ASC
+         FOR UPDATE`,
+        [entityId, user.id, endDate, startDate]
+      );
+
+      if (conflicts.length > 0 && !isUnavoidable) {
+        await conn.rollback();
+        const c = conflicts[0];
+        res.status(409).json({
+          error: `These dates are blocked: ${String(c.employee_name)} (${String(c.ref_code || '')}) is already scheduled off from ${toDateOnlyString(c.start_date)} to ${toDateOnlyString(c.end_date)}. Only one colleague per subsidiary can be on planned leave at a time.`,
+        });
+        return;
+      }
+
+      const overlapNote =
+        conflicts.length > 0
+          ? ` [OVERLAP WARNING: overlaps with ${conflicts
+              .map((c) => `${String(c.employee_name)} (${toDateOnlyString(c.start_date)}→${toDateOnlyString(c.end_date)})`)
+              .join(', ')}]`
+          : '';
+
+      const [result] = await conn.execute<mysql.ResultSetHeader>(
+        `INSERT INTO leave_requests
+          (user_id, entity_id, leave_type, start_date, end_date, working_days, reason,
+           handover_user_id, handover_notes, status,
+           attachment_name, attachment_mime, attachment_data,
+           stage_entered_at, stage_due_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_ADMIN', ?, ?, ?, ?, ?)`,
+        [
+          user.id,
+          entityId,
+          leaveType,
+          startDate,
+          endDate,
+          workingDays,
+          reason,
+          handoverUserId || null,
+          handoverNotes,
+          req.file ? req.file.originalname : null,
+          req.file ? req.file.mimetype : null,
+          req.file ? req.file.buffer : null,
+          nowSql,
+          dueSql,
+        ]
+      );
+
+      leaveId = result.insertId;
+      const yearStr = startDate.slice(0, 4);
+      refCode = `LV-${yearStr}-${String(leaveId).padStart(4, '0')}`;
+      await conn.execute(`UPDATE leave_requests SET ref_code = ? WHERE id = ?`, [refCode, leaveId]);
+
+      await conn.execute(
+        `INSERT INTO approval_audit_logs (module, record_id, actor_id, action, is_exec_override, comment)
+         VALUES ('leave', ?, ?, 'SUBMITTED', 0, ?)`,
+        [
+          leaveId,
+          user.id,
+          `${LEAVE_TYPE_LABELS[leaveType]}: ${startDate} to ${endDate} (${workingDays}d)${overlapNote}`,
+        ]
+      );
+
+      await conn.commit();
+    } catch (txErr) {
+      await conn.rollback();
+      throw txErr;
+    } finally {
+      conn.release();
+    }
 
     // Sync attachment to Google Drive asynchronously
     if (req.file) {

@@ -226,6 +226,26 @@ export function LeavePage() {
   const needsSickNote = leaveType === 'SICK' && liveWorkingDays > 2;
   const isUnavoidable = UNAVOIDABLE_TYPES.includes(leaveType);
 
+  // Days ALREADY BOOKED by the current user (ALWAYS blocked for all leave types)
+  const ownBookedMap = useMemo(() => {
+    const map = new Map<string, { ref_code: string; status: LeaveStatus }>();
+    for (const item of data?.items ?? []) {
+      if (item.user_id !== user?.id) continue;
+      if (!['PENDING_ADMIN', 'PENDING_EXEC', 'APPROVED'].includes(item.status)) continue;
+      const s = new Date(`${item.start_date}T00:00:00Z`);
+      const e = new Date(`${item.end_date}T00:00:00Z`);
+      const cur = new Date(s.getTime());
+      let guard = 0;
+      while (cur <= e && guard < 180) {
+        const iso = cur.toISOString().slice(0, 10);
+        map.set(iso, { ref_code: item.ref_code, status: item.status });
+        cur.setUTCDate(cur.getUTCDate() + 1);
+        guard += 1;
+      }
+    }
+    return map;
+  }, [data?.items, user?.id]);
+
   // Days blocked by another colleague in the SELECTED subsidiary (entity_id)
   const subsidiaryBlockedMap = useMemo(() => {
     const map = new Map<string, { employee_name: string; ref_code: string; status: LeaveStatus }[]>();
@@ -277,7 +297,18 @@ export function LeavePage() {
     const firstDow = new Date(Date.UTC(pickerDate.year, pickerDate.month, 1)).getUTCDay();
     const total = new Date(Date.UTC(pickerDate.year, pickerDate.month + 1, 0)).getUTCDate();
     const leadingBlanks = (firstDow + 6) % 7; // Monday-first grid
-    const cells: ({ empty: true } | { empty: false; iso: string; dayNum: number; isWeekend: boolean; holiday?: string; blocked: { employee_name: string; ref_code: string; status: LeaveStatus }[] })[] = [];
+    const cells: (
+      | { empty: true }
+      | {
+          empty: false;
+          iso: string;
+          dayNum: number;
+          isWeekend: boolean;
+          holiday?: string;
+          ownBooked?: { ref_code: string; status: LeaveStatus };
+          blocked: { employee_name: string; ref_code: string; status: LeaveStatus }[];
+        }
+    )[] = [];
     for (let i = 0; i < leadingBlanks; i++) cells.push({ empty: true });
     for (let d = 1; d <= total; d++) {
       const dt = new Date(Date.UTC(pickerDate.year, pickerDate.month, d));
@@ -289,11 +320,12 @@ export function LeavePage() {
         dayNum: d,
         isWeekend: dow === 0 || dow === 6,
         holiday: holidayMap.get(iso),
+        ownBooked: ownBookedMap.get(iso),
         blocked: subsidiaryBlockedMap.get(iso) ?? [],
       });
     }
     return cells;
-  }, [holidayMap, pickerDate.month, pickerDate.year, subsidiaryBlockedMap]);
+  }, [holidayMap, ownBookedMap, pickerDate.month, pickerDate.year, subsidiaryBlockedMap]);
 
   const pickerMonthLabel = new Date(Date.UTC(pickerDate.year, pickerDate.month, 1)).toLocaleDateString('en-GB', {
     month: 'long',
@@ -301,7 +333,12 @@ export function LeavePage() {
     timeZone: 'UTC',
   });
 
-  const handlePickerDayClick = (iso: string, isBlocked: boolean) => {
+  const handlePickerDayClick = (iso: string, isOwnBooked: boolean, isBlocked: boolean) => {
+    if (isOwnBooked) {
+      const own = ownBookedMap.get(iso);
+      toast('Already booked', `You already have an active request (${own?.ref_code}) covering ${iso}.`, 'error');
+      return;
+    }
     if (isBlocked && !isUnavoidable) {
       const names = (subsidiaryBlockedMap.get(iso) ?? []).map((b) => b.employee_name).join(', ');
       toast('Date blocked', `${names} in this subsidiary is already off on ${iso}.`, 'error');
@@ -313,14 +350,23 @@ export function LeavePage() {
     } else if (iso < startDate) {
       setStartDate(iso);
     } else {
-      // For planned leave, block ranges spanning a colleague's booked day
-      if (!isUnavoidable) {
-        const s = new Date(`${startDate}T00:00:00Z`);
-        const e = new Date(`${iso}T00:00:00Z`);
-        const cur = new Date(s.getTime());
-        let guard = 0;
-        while (cur <= e && guard < 180) {
-          const checkIso = cur.toISOString().slice(0, 10);
+      // Check every day in range for self-overlap (ALWAYS blocked) & colleague overlap (planned leave)
+      const s = new Date(`${startDate}T00:00:00Z`);
+      const e = new Date(`${iso}T00:00:00Z`);
+      const cur = new Date(s.getTime());
+      let guard = 0;
+      while (cur <= e && guard < 180) {
+        const checkIso = cur.toISOString().slice(0, 10);
+        const own = ownBookedMap.get(checkIso);
+        if (own) {
+          toast(
+            'Range includes your booked date',
+            `You already have an active request (${own.ref_code}) covering ${checkIso}.`,
+            'error'
+          );
+          return;
+        }
+        if (!isUnavoidable) {
           const b = subsidiaryBlockedMap.get(checkIso);
           if (b && b.length > 0) {
             toast(
@@ -330,9 +376,9 @@ export function LeavePage() {
             );
             return;
           }
-          cur.setUTCDate(cur.getUTCDate() + 1);
-          guard += 1;
         }
+        cur.setUTCDate(cur.getUTCDate() + 1);
+        guard += 1;
       }
       setEndDate(iso);
     }
@@ -436,6 +482,7 @@ export function LeavePage() {
 
   const handleSubmitLeave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     if (!startDate || !endDate) {
       toast('Select dates', 'Please choose start and end dates.', 'error');
       return;
@@ -770,6 +817,11 @@ export function LeavePage() {
                           onClick={() => {
                             if (d.holiday) {
                               toast(d.holiday, `Ghana Statutory Public Holiday · ${d.iso}`);
+                              return;
+                            }
+                            const own = ownBookedMap.get(d.iso);
+                            if (own) {
+                              toast('Already booked', `You already booked ${d.iso} (${own.ref_code}).`, 'error');
                               return;
                             }
                             resetCreateForm();
@@ -1178,7 +1230,11 @@ export function LeavePage() {
               Subsidiary
               <select
                 value={formEntityId}
-                onChange={(e) => setFormEntityId(Number(e.target.value))}
+                onChange={(e) => {
+                  setFormEntityId(Number(e.target.value));
+                  setStartDate('');
+                  setEndDate('');
+                }}
                 className="mt-1 min-h-[42px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs outline-none focus:border-[#064E3B]"
               >
                 {entities.map((en) => (
@@ -1253,14 +1309,16 @@ export function LeavePage() {
             <div className="mt-1 grid grid-cols-7 gap-1">
               {pickerDays.map((cell, idx) => {
                 if (cell.empty) return <div key={`e-${idx}`} />;
+                const isOwnBooked = Boolean(cell.ownBooked);
                 const isBlocked = cell.blocked.length > 0;
                 const isSelectedStart = startDate === cell.iso;
                 const isSelectedEnd = endDate === cell.iso;
                 const inRange =
                   Boolean(startDate && endDate) && cell.iso >= startDate && cell.iso <= endDate;
-                const disabledForPlanned = isBlocked && !isUnavoidable;
+                const disabledForPlanned = isOwnBooked || (isBlocked && !isUnavoidable);
                 const titleParts: string[] = [cell.iso];
                 if (cell.holiday) titleParts.push(`Ghana Holiday: ${cell.holiday}`);
+                if (cell.ownBooked) titleParts.push(`Already booked by you (${cell.ownBooked.ref_code})`);
                 if (isBlocked) titleParts.push(`Booked: ${cell.blocked.map((b) => b.employee_name).join(', ')}`);
 
                 return (
@@ -1268,28 +1326,30 @@ export function LeavePage() {
                     key={cell.iso}
                     type="button"
                     title={titleParts.join(' · ')}
-                    onClick={() => handlePickerDayClick(cell.iso, isBlocked)}
+                    onClick={() => handlePickerDayClick(cell.iso, isOwnBooked, isBlocked)}
                     className={cn(
                       'relative flex h-9 flex-col items-center justify-center rounded-lg text-[11px] font-bold transition tabular-nums',
                       isSelectedStart || isSelectedEnd
                         ? 'bg-[#064E3B] text-white shadow-xs'
                         : inRange
                           ? 'bg-emerald-100 text-emerald-950'
-                          : disabledForPlanned
-                            ? 'cursor-not-allowed bg-[repeating-linear-gradient(135deg,#fee2e2,#fee2e2_4px,#fecaca_4px,#fecaca_8px)] text-rose-700'
-                            : isBlocked && isUnavoidable
-                              ? 'bg-amber-100 text-amber-900 ring-1 ring-amber-300'
-                              : cell.holiday
-                                ? 'bg-amber-100/90 text-amber-900'
-                                : cell.isWeekend
-                                  ? 'bg-slate-200/60 text-slate-400'
-                                  : 'bg-white text-slate-700 hover:bg-emerald-50'
+                          : isOwnBooked
+                            ? 'cursor-not-allowed bg-[repeating-linear-gradient(135deg,#e2e8f0,#e2e8f0_4px,#cbd5e1_4px,#cbd5e1_8px)] text-slate-600'
+                            : disabledForPlanned
+                              ? 'cursor-not-allowed bg-[repeating-linear-gradient(135deg,#fee2e2,#fee2e2_4px,#fecaca_4px,#fecaca_8px)] text-rose-700'
+                              : isBlocked && isUnavoidable
+                                ? 'bg-amber-100 text-amber-900 ring-1 ring-amber-300'
+                                : cell.holiday
+                                  ? 'bg-amber-100/90 text-amber-900'
+                                  : cell.isWeekend
+                                    ? 'bg-slate-200/60 text-slate-400'
+                                    : 'bg-white text-slate-700 hover:bg-emerald-50'
                     )}
                   >
                     <span>{cell.dayNum}</span>
                     {cell.holiday && <span className="h-1 w-1 rounded-full bg-amber-600" />}
-                    {!cell.holiday && isBlocked && (
-                      <span className="h-1 w-1 rounded-full bg-rose-600" />
+                    {!cell.holiday && (isOwnBooked || isBlocked) && (
+                      <span className={cn('h-1 w-1 rounded-full', isOwnBooked ? 'bg-slate-700' : 'bg-rose-600')} />
                     )}
                   </button>
                 );
@@ -1298,7 +1358,10 @@ export function LeavePage() {
 
             <div className="mt-2.5 flex flex-wrap items-center gap-3 text-[10px] text-slate-500">
               <span className="inline-flex items-center gap-1">
-                <span className="h-2.5 w-2.5 rounded-sm bg-rose-200" /> Blocked (colleague in subsidiary)
+                <span className="h-2.5 w-2.5 rounded-sm bg-slate-300" /> Your booked dates
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="h-2.5 w-2.5 rounded-sm bg-rose-200" /> Colleague booked
               </span>
               <span className="inline-flex items-center gap-1">
                 <span className="h-2.5 w-2.5 rounded-sm bg-amber-200" /> Ghana Holiday
