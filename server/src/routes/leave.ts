@@ -529,6 +529,38 @@ leaveRouter.post('/', upload.single('attachment'), async (req, res, next) => {
       }
     }
 
+    // Same-subsidiary no-overlap policy:
+    // Hard-block planned leave types; warn-only for urgent/unavoidable types.
+    const UNAVOIDABLE_TYPES: LeaveType[] = ['SICK', 'BEREAVEMENT', 'MATERNITY_PATERNITY'];
+    const [conflicts] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT lr.id, lr.ref_code, lr.start_date, lr.end_date, lr.status, u.name AS employee_name
+       FROM leave_requests lr
+       JOIN users u ON u.id = lr.user_id
+       WHERE lr.entity_id = ?
+         AND lr.user_id <> ?
+         AND lr.status IN ('PENDING_ADMIN', 'PENDING_EXEC', 'APPROVED')
+         AND lr.start_date <= ?
+         AND lr.end_date >= ?
+       ORDER BY lr.start_date ASC`,
+      [entityId, user.id, endDate, startDate]
+    );
+
+    const isUnavoidable = UNAVOIDABLE_TYPES.includes(leaveType);
+    if (conflicts.length > 0 && !isUnavoidable) {
+      const c = conflicts[0];
+      res.status(409).json({
+        error: `These dates are blocked: ${String(c.employee_name)} (${String(c.ref_code || '')}) is already scheduled off from ${toDateOnlyString(c.start_date)} to ${toDateOnlyString(c.end_date)}. Only one colleague per subsidiary can be on planned leave at a time.`,
+      });
+      return;
+    }
+
+    const overlapNote =
+      conflicts.length > 0
+        ? ` [OVERLAP WARNING: overlaps with ${conflicts
+            .map((c) => `${String(c.employee_name)} (${toDateOnlyString(c.start_date)}→${toDateOnlyString(c.end_date)})`)
+            .join(', ')}]`
+        : '';
+
     const nowSql = toSqlDateTime(new Date());
     const dueSql = toSqlDateTime(computeStageDueAt('STANDARD'));
 
@@ -565,7 +597,12 @@ leaveRouter.post('/', upload.single('attachment'), async (req, res, next) => {
     await pool.execute(
       `INSERT INTO audit_logs (module, record_id, actor_user_id, actor_name, action, comment)
        VALUES ('leave', ?, ?, ?, 'SUBMITTED', ?)`,
-      [leaveId, user.id, user.name, `${LEAVE_TYPE_LABELS[leaveType]}: ${startDate} to ${endDate} (${workingDays}d)`]
+      [
+        leaveId,
+        user.id,
+        user.name,
+        `${LEAVE_TYPE_LABELS[leaveType]}: ${startDate} to ${endDate} (${workingDays}d)${overlapNote}`,
+      ]
     );
 
     // Sync attachment to Google Drive asynchronously

@@ -112,6 +112,8 @@ const STATUS_META: Record<LeaveStatus, { label: string; className: string }> = {
   CANCELLED: { label: 'Cancelled', className: 'bg-slate-200 text-slate-600' },
 };
 
+const UNAVOIDABLE_TYPES: LeaveType[] = ['SICK', 'BEREAVEMENT', 'MATERNITY_PATERNITY'];
+
 function countClientWorkingDays(start: string, end: string, holidaySet: Set<string>): number {
   if (!start || !end || end < start) return 0;
   const s = new Date(`${start}T00:00:00Z`);
@@ -137,6 +139,10 @@ export function LeavePage() {
 
   // Month navigation for Overlap Calendar
   const [viewDate, setViewDate] = useState(() => {
+    const now = new Date();
+    return { year: now.getUTCFullYear(), month: now.getUTCMonth() };
+  });
+  const [pickerDate, setPickerDate] = useState(() => {
     const now = new Date();
     return { year: now.getUTCFullYear(), month: now.getUTCMonth() };
   });
@@ -218,6 +224,119 @@ export function LeavePage() {
   );
 
   const needsSickNote = leaveType === 'SICK' && liveWorkingDays > 2;
+  const isUnavoidable = UNAVOIDABLE_TYPES.includes(leaveType);
+
+  // Days blocked by another colleague in the SELECTED subsidiary (entity_id)
+  const subsidiaryBlockedMap = useMemo(() => {
+    const map = new Map<string, { employee_name: string; ref_code: string; status: LeaveStatus }[]>();
+    for (const item of data?.items ?? []) {
+      if (item.entity_id !== formEntityId) continue;
+      if (item.user_id === user?.id) continue;
+      if (!['PENDING_ADMIN', 'PENDING_EXEC', 'APPROVED'].includes(item.status)) continue;
+      const s = new Date(`${item.start_date}T00:00:00Z`);
+      const e = new Date(`${item.end_date}T00:00:00Z`);
+      const cur = new Date(s.getTime());
+      let guard = 0;
+      while (cur <= e && guard < 180) {
+        const iso = cur.toISOString().slice(0, 10);
+        const existing = map.get(iso) ?? [];
+        existing.push({ employee_name: item.employee_name, ref_code: item.ref_code, status: item.status });
+        map.set(iso, existing);
+        cur.setUTCDate(cur.getUTCDate() + 1);
+        guard += 1;
+      }
+    }
+    return map;
+  }, [data?.items, formEntityId, user?.id]);
+
+  // Conflicts within currently chosen [startDate, endDate]
+  const rangeConflicts = useMemo(() => {
+    if (!startDate || !endDate || endDate < startDate) return [];
+    const seen = new Set<string>();
+    const out: { employee_name: string; ref_code: string }[] = [];
+    const s = new Date(`${startDate}T00:00:00Z`);
+    const e = new Date(`${endDate}T00:00:00Z`);
+    const cur = new Date(s.getTime());
+    let guard = 0;
+    while (cur <= e && guard < 180) {
+      const iso = cur.toISOString().slice(0, 10);
+      for (const b of subsidiaryBlockedMap.get(iso) ?? []) {
+        if (!seen.has(b.ref_code)) {
+          seen.add(b.ref_code);
+          out.push({ employee_name: b.employee_name, ref_code: b.ref_code });
+        }
+      }
+      cur.setUTCDate(cur.getUTCDate() + 1);
+      guard += 1;
+    }
+    return out;
+  }, [endDate, startDate, subsidiaryBlockedMap]);
+
+  // Calendar grid for the interactive Request Leave date picker
+  const pickerDays = useMemo(() => {
+    const firstDow = new Date(Date.UTC(pickerDate.year, pickerDate.month, 1)).getUTCDay();
+    const total = new Date(Date.UTC(pickerDate.year, pickerDate.month + 1, 0)).getUTCDate();
+    const leadingBlanks = (firstDow + 6) % 7; // Monday-first grid
+    const cells: ({ empty: true } | { empty: false; iso: string; dayNum: number; isWeekend: boolean; holiday?: string; blocked: { employee_name: string; ref_code: string; status: LeaveStatus }[] })[] = [];
+    for (let i = 0; i < leadingBlanks; i++) cells.push({ empty: true });
+    for (let d = 1; d <= total; d++) {
+      const dt = new Date(Date.UTC(pickerDate.year, pickerDate.month, d));
+      const iso = dt.toISOString().slice(0, 10);
+      const dow = dt.getUTCDay();
+      cells.push({
+        empty: false,
+        iso,
+        dayNum: d,
+        isWeekend: dow === 0 || dow === 6,
+        holiday: holidayMap.get(iso),
+        blocked: subsidiaryBlockedMap.get(iso) ?? [],
+      });
+    }
+    return cells;
+  }, [holidayMap, pickerDate.month, pickerDate.year, subsidiaryBlockedMap]);
+
+  const pickerMonthLabel = new Date(Date.UTC(pickerDate.year, pickerDate.month, 1)).toLocaleDateString('en-GB', {
+    month: 'long',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
+
+  const handlePickerDayClick = (iso: string, isBlocked: boolean) => {
+    if (isBlocked && !isUnavoidable) {
+      const names = (subsidiaryBlockedMap.get(iso) ?? []).map((b) => b.employee_name).join(', ');
+      toast('Date blocked', `${names} in this subsidiary is already off on ${iso}.`, 'error');
+      return;
+    }
+    if (!startDate || (startDate && endDate)) {
+      setStartDate(iso);
+      setEndDate('');
+    } else if (iso < startDate) {
+      setStartDate(iso);
+    } else {
+      // For planned leave, block ranges spanning a colleague's booked day
+      if (!isUnavoidable) {
+        const s = new Date(`${startDate}T00:00:00Z`);
+        const e = new Date(`${iso}T00:00:00Z`);
+        const cur = new Date(s.getTime());
+        let guard = 0;
+        while (cur <= e && guard < 180) {
+          const checkIso = cur.toISOString().slice(0, 10);
+          const b = subsidiaryBlockedMap.get(checkIso);
+          if (b && b.length > 0) {
+            toast(
+              'Range includes blocked date',
+              `${b[0].employee_name} is already off on ${checkIso}. Pick an unblocked range.`,
+              'error'
+            );
+            return;
+          }
+          cur.setUTCDate(cur.getUTCDate() + 1);
+          guard += 1;
+        }
+      }
+      setEndDate(iso);
+    }
+  };
 
   // Calendar grid dates for active month
   const daysInMonth = useMemo(() => {
@@ -645,11 +764,29 @@ export function LeavePage() {
                       const isToday = d.iso === todayIso;
                       const overlapCount = overlapDays[d.iso];
                       return (
-                        <div
+                        <button
                           key={d.iso}
-                          title={d.holiday ? `Ghana Holiday: ${d.holiday}` : overlapCount ? `${overlapCount} people off` : d.iso}
+                          type="button"
+                          onClick={() => {
+                            if (d.holiday) {
+                              toast(d.holiday, `Ghana Statutory Public Holiday · ${d.iso}`);
+                              return;
+                            }
+                            resetCreateForm();
+                            setStartDate(d.iso);
+                            setEndDate('');
+                            setPickerDate({ year: viewDate.year, month: viewDate.month });
+                            setCreateOpen(true);
+                          }}
+                          title={
+                            d.holiday
+                              ? `Ghana Holiday: ${d.holiday}`
+                              : overlapCount
+                                ? `${overlapCount} people off`
+                                : `Click to request leave starting ${d.iso}`
+                          }
                           className={cn(
-                            'flex flex-col items-center rounded-lg py-1 text-[9px] font-semibold',
+                            'flex flex-col items-center rounded-lg py-1 text-[9px] font-semibold transition hover:ring-1 hover:ring-[#064E3B]/40',
                             isToday
                               ? 'bg-[#064E3B] text-white'
                               : d.holiday
@@ -661,7 +798,7 @@ export function LeavePage() {
                         >
                           <span>{d.weekday[0]}</span>
                           <span className="text-[10px] font-bold tabular-nums">{d.dayNum}</span>
-                        </div>
+                        </button>
                       );
                     })}
                   </div>
@@ -764,6 +901,41 @@ export function LeavePage() {
               <span className="h-2.5 w-2.5 rounded-sm bg-amber-200" /> Ghana Holiday
             </span>
           </div>
+
+          {/* Interactive Ghana Statutory Public Holidays Strip */}
+          {(data?.holidays ?? []).filter((h) => h.year === viewDate.year).length > 0 && (
+            <div className="mt-4 border-t border-slate-100 pt-4">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                Ghana Statutory Public Holidays ({viewDate.year}) — click to jump to month
+              </p>
+              <div className="mt-2.5 flex flex-wrap gap-2">
+                {(data?.holidays ?? [])
+                  .filter((h) => h.year === viewDate.year)
+                  .map((h) => {
+                    const monthIdx = Number(h.holiday_date.slice(5, 7)) - 1;
+                    const isActiveMonth = monthIdx === viewDate.month;
+                    return (
+                      <button
+                        key={h.id}
+                        type="button"
+                        onClick={() => setViewDate({ year: h.year, month: monthIdx })}
+                        className={cn(
+                          'inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[11px] font-semibold transition',
+                          isActiveMonth
+                            ? 'bg-amber-200 text-amber-950 ring-1 ring-amber-400'
+                            : 'bg-amber-50 text-amber-900 hover:bg-amber-100'
+                        )}
+                      >
+                        <span className="font-[var(--font-mono)] text-[10px] opacity-80">
+                          {h.holiday_date.slice(5)}
+                        </span>
+                        <span>{h.name}</span>
+                      </button>
+                    );
+                  })}
+              </div>
+            </div>
+          )}
         </section>
       )}
 
@@ -1033,28 +1205,117 @@ export function LeavePage() {
             </label>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
-            <label className="block text-xs font-semibold text-slate-700">
-              Start Date
-              <input
-                type="date"
-                required
-                value={startDate}
-                onChange={(e) => setStartDate(e.target.value)}
-                className="mt-1 min-h-[42px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs outline-none focus:border-[#064E3B]"
-              />
-            </label>
-            <label className="block text-xs font-semibold text-slate-700">
-              End Date
-              <input
-                type="date"
-                required
-                min={startDate || undefined}
-                value={endDate}
-                onChange={(e) => setEndDate(e.target.value)}
-                className="mt-1 min-h-[42px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs outline-none focus:border-[#064E3B]"
-              />
-            </label>
+          {/* Interactive Subsidiary-Aware Leave Date Picker */}
+          <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-3.5">
+            <div className="flex items-center justify-between">
+              <p className="text-xs font-bold text-slate-800">
+                Select Dates{' '}
+                <span className="font-normal text-slate-500">
+                  ({startDate ? `${startDate}${endDate ? ` → ${endDate}` : ' (pick end date)'}` : 'click start date'})
+                </span>
+              </p>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPickerDate((v) =>
+                      v.month === 0 ? { year: v.year - 1, month: 11 } : { year: v.year, month: v.month - 1 }
+                    )
+                  }
+                  className="flex h-7 w-7 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
+                  aria-label="Previous picker month"
+                >
+                  <CaretLeft size={12} weight="bold" />
+                </button>
+                <span className="min-w-[105px] text-center text-[11px] font-bold text-slate-800">
+                  {pickerMonthLabel}
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPickerDate((v) =>
+                      v.month === 11 ? { year: v.year + 1, month: 0 } : { year: v.year, month: v.month + 1 }
+                    )
+                  }
+                  className="flex h-7 w-7 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
+                  aria-label="Next picker month"
+                >
+                  <CaretRight size={12} weight="bold" />
+                </button>
+              </div>
+            </div>
+
+            <div className="mt-2.5 grid grid-cols-7 gap-1 text-center text-[10px] font-semibold text-slate-400">
+              {['Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa', 'Su'].map((wd) => (
+                <div key={wd}>{wd}</div>
+              ))}
+            </div>
+            <div className="mt-1 grid grid-cols-7 gap-1">
+              {pickerDays.map((cell, idx) => {
+                if (cell.empty) return <div key={`e-${idx}`} />;
+                const isBlocked = cell.blocked.length > 0;
+                const isSelectedStart = startDate === cell.iso;
+                const isSelectedEnd = endDate === cell.iso;
+                const inRange =
+                  Boolean(startDate && endDate) && cell.iso >= startDate && cell.iso <= endDate;
+                const disabledForPlanned = isBlocked && !isUnavoidable;
+                const titleParts: string[] = [cell.iso];
+                if (cell.holiday) titleParts.push(`Ghana Holiday: ${cell.holiday}`);
+                if (isBlocked) titleParts.push(`Booked: ${cell.blocked.map((b) => b.employee_name).join(', ')}`);
+
+                return (
+                  <button
+                    key={cell.iso}
+                    type="button"
+                    title={titleParts.join(' · ')}
+                    onClick={() => handlePickerDayClick(cell.iso, isBlocked)}
+                    className={cn(
+                      'relative flex h-9 flex-col items-center justify-center rounded-lg text-[11px] font-bold transition tabular-nums',
+                      isSelectedStart || isSelectedEnd
+                        ? 'bg-[#064E3B] text-white shadow-xs'
+                        : inRange
+                          ? 'bg-emerald-100 text-emerald-950'
+                          : disabledForPlanned
+                            ? 'cursor-not-allowed bg-[repeating-linear-gradient(135deg,#fee2e2,#fee2e2_4px,#fecaca_4px,#fecaca_8px)] text-rose-700'
+                            : isBlocked && isUnavoidable
+                              ? 'bg-amber-100 text-amber-900 ring-1 ring-amber-300'
+                              : cell.holiday
+                                ? 'bg-amber-100/90 text-amber-900'
+                                : cell.isWeekend
+                                  ? 'bg-slate-200/60 text-slate-400'
+                                  : 'bg-white text-slate-700 hover:bg-emerald-50'
+                    )}
+                  >
+                    <span>{cell.dayNum}</span>
+                    {cell.holiday && <span className="h-1 w-1 rounded-full bg-amber-600" />}
+                    {!cell.holiday && isBlocked && (
+                      <span className="h-1 w-1 rounded-full bg-rose-600" />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="mt-2.5 flex flex-wrap items-center gap-3 text-[10px] text-slate-500">
+              <span className="inline-flex items-center gap-1">
+                <span className="h-2.5 w-2.5 rounded-sm bg-rose-200" /> Blocked (colleague in subsidiary)
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="h-2.5 w-2.5 rounded-sm bg-amber-200" /> Ghana Holiday
+              </span>
+              {(startDate || endDate) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStartDate('');
+                    setEndDate('');
+                  }}
+                  className="ml-auto font-semibold text-[#064E3B] hover:underline"
+                >
+                  Clear dates
+                </button>
+              )}
+            </div>
           </div>
 
           {startDate && endDate && (
@@ -1064,6 +1325,11 @@ export function LeavePage() {
               {leaveType === 'ANNUAL' && balance && liveWorkingDays > balance.remaining_annual && (
                 <p className="mt-1 font-semibold text-rose-600">
                   Exceeds your remaining balance of {balance.remaining_annual} day(s).
+                </p>
+              )}
+              {rangeConflicts.length > 0 && isUnavoidable && (
+                <p className="mt-1 font-semibold text-amber-800">
+                  Overlap warning: {rangeConflicts.map((c) => `${c.employee_name} (${c.ref_code})`).join(', ')} is also scheduled off. Allowed for urgent/unavoidable leave — Admin & Senior Management will be notified.
                 </p>
               )}
             </div>
