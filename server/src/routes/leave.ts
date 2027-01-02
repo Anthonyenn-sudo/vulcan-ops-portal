@@ -238,8 +238,8 @@ leaveRouter.post('/email-action/execute', async (req, res, next) => {
         await pool.execute(`UPDATE leave_email_tokens SET used_at = NOW() WHERE token = ?`, [token]);
         await revokeLeaveTokensForStep(leaveId, 'STEP_ADMIN');
         await pool.execute(
-          `INSERT INTO audit_logs (module, record_id, actor_user_id, actor_name, action, comment) VALUES ('leave', ?, ?, ?, 'ADMIN_APPROVED', ?)`,
-          [leaveId, actorId, String(row.actor_name || 'Admin (Email)'), comment || 'Approved via email']
+          `INSERT INTO approval_audit_logs (module, record_id, actor_id, action, is_exec_override, comment) VALUES ('leave', ?, ?, 'ADMIN_APPROVED', 0, ?)`,
+          [leaveId, actorId ?? Number(row.owner_id), comment || 'Approved via email']
         );
         notifyRole('SENIOR_MGMT', 'Leave Final Approval Needed', `${row.ref_code} is ready for final approval.`);
         void sendLeaveForwardedToExec(leaveId);
@@ -253,8 +253,8 @@ leaveRouter.post('/email-action/execute', async (req, res, next) => {
         await pool.execute(`UPDATE leave_email_tokens SET used_at = NOW() WHERE token = ?`, [token]);
         await revokeLeaveTokensForStep(leaveId);
         await pool.execute(
-          `INSERT INTO audit_logs (module, record_id, actor_user_id, actor_name, action, comment) VALUES ('leave', ?, ?, ?, 'ADMIN_REJECTED', ?)`,
-          [leaveId, actorId, String(row.actor_name || 'Admin (Email)'), comment]
+          `INSERT INTO approval_audit_logs (module, record_id, actor_id, action, is_exec_override, comment) VALUES ('leave', ?, ?, 'ADMIN_REJECTED', 0, ?)`,
+          [leaveId, actorId ?? Number(row.owner_id), comment]
         );
         createNotification(Number(row.owner_id), 'Leave Request Rejected', `${row.ref_code} was rejected during Admin review.`);
         void sendLeaveDecisionEmail(leaveId, 'REJECTED', comment);
@@ -276,8 +276,8 @@ leaveRouter.post('/email-action/execute', async (req, res, next) => {
         await pool.execute(`UPDATE leave_email_tokens SET used_at = NOW() WHERE token = ?`, [token]);
         await revokeLeaveTokensForStep(leaveId, 'STEP_EXEC');
         await pool.execute(
-          `INSERT INTO audit_logs (module, record_id, actor_user_id, actor_name, action, comment) VALUES ('leave', ?, ?, ?, 'EXEC_APPROVED', ?)`,
-          [leaveId, actorId, String(row.actor_name || 'Senior Mgmt (Email)'), comment || 'Approved via email']
+          `INSERT INTO approval_audit_logs (module, record_id, actor_id, action, is_exec_override, comment) VALUES ('leave', ?, ?, 'EXEC_APPROVED', 0, ?)`,
+          [leaveId, actorId ?? Number(row.owner_id), comment || 'Approved via email']
         );
         createNotification(Number(row.owner_id), 'Leave Approved', `${row.ref_code} has received final approval.`);
         void sendLeaveDecisionEmail(leaveId, 'APPROVED', comment);
@@ -291,8 +291,8 @@ leaveRouter.post('/email-action/execute', async (req, res, next) => {
         await pool.execute(`UPDATE leave_email_tokens SET used_at = NOW() WHERE token = ?`, [token]);
         await revokeLeaveTokensForStep(leaveId);
         await pool.execute(
-          `INSERT INTO audit_logs (module, record_id, actor_user_id, actor_name, action, comment) VALUES ('leave', ?, ?, ?, 'EXEC_REJECTED', ?)`,
-          [leaveId, actorId, String(row.actor_name || 'Senior Mgmt (Email)'), comment]
+          `INSERT INTO approval_audit_logs (module, record_id, actor_id, action, is_exec_override, comment) VALUES ('leave', ?, ?, 'EXEC_REJECTED', 0, ?)`,
+          [leaveId, actorId ?? Number(row.owner_id), comment]
         );
         createNotification(Number(row.owner_id), 'Leave Request Rejected', `${row.ref_code} was rejected by Senior Management.`);
         void sendLeaveDecisionEmail(leaveId, 'REJECTED', comment);
@@ -595,12 +595,11 @@ leaveRouter.post('/', upload.single('attachment'), async (req, res, next) => {
     await pool.execute(`UPDATE leave_requests SET ref_code = ? WHERE id = ?`, [refCode, leaveId]);
 
     await pool.execute(
-      `INSERT INTO audit_logs (module, record_id, actor_user_id, actor_name, action, comment)
-       VALUES ('leave', ?, ?, ?, 'SUBMITTED', ?)`,
+      `INSERT INTO approval_audit_logs (module, record_id, actor_id, action, is_exec_override, comment)
+       VALUES ('leave', ?, ?, 'SUBMITTED', 0, ?)`,
       [
         leaveId,
         user.id,
-        user.name,
         `${LEAVE_TYPE_LABELS[leaveType]}: ${startDate} to ${endDate} (${workingDays}d)${overlapNote}`,
       ]
     );
@@ -686,9 +685,9 @@ leaveRouter.post('/:id/admin-decision', requireRole('ADMIN'), async (req, res, n
       );
       await revokeLeaveTokensForStep(id, 'STEP_ADMIN');
       await pool.execute(
-        `INSERT INTO audit_logs (module, record_id, actor_user_id, actor_name, action, comment)
-         VALUES ('leave', ?, ?, ?, 'ADMIN_APPROVED', ?)`,
-        [id, user.id, user.name, comment || 'Forwarded to Senior Management']
+        `INSERT INTO approval_audit_logs (module, record_id, actor_id, action, is_exec_override, comment)
+         VALUES ('leave', ?, ?, 'ADMIN_APPROVED', 0, ?)`,
+        [id, user.id, comment || 'Forwarded to Senior Management']
       );
       await notifyRole('SENIOR_MGMT', 'Leave Final Approval Needed', `${lr.ref_code} is ready for final approval.`);
       void sendLeaveForwardedToExec(id);
@@ -707,9 +706,9 @@ leaveRouter.post('/:id/admin-decision', requireRole('ADMIN'), async (req, res, n
       );
       await revokeLeaveTokensForStep(id);
       await pool.execute(
-        `INSERT INTO audit_logs (module, record_id, actor_user_id, actor_name, action, comment)
-         VALUES ('leave', ?, ?, ?, 'ADMIN_REJECTED', ?)`,
-        [id, user.id, user.name, comment]
+        `INSERT INTO approval_audit_logs (module, record_id, actor_id, action, is_exec_override, comment)
+         VALUES ('leave', ?, ?, 'ADMIN_REJECTED', 0, ?)`,
+        [id, user.id, comment]
       );
       await createNotification(Number(lr.user_id), 'Leave Request Rejected', `${lr.ref_code} was rejected by Admin.`);
       void sendLeaveDecisionEmail(id, 'REJECTED', comment);
@@ -755,9 +754,9 @@ leaveRouter.post('/:id/exec-decision', requireRole('SENIOR_MGMT'), async (req, r
       );
       await revokeLeaveTokensForStep(id, 'STEP_EXEC');
       await pool.execute(
-        `INSERT INTO audit_logs (module, record_id, actor_user_id, actor_name, action, comment)
-         VALUES ('leave', ?, ?, ?, 'EXEC_APPROVED', ?)`,
-        [id, user.id, user.name, comment || 'Final approval granted']
+        `INSERT INTO approval_audit_logs (module, record_id, actor_id, action, is_exec_override, comment)
+         VALUES ('leave', ?, ?, 'EXEC_APPROVED', 0, ?)`,
+        [id, user.id, comment || 'Final approval granted']
       );
       await createNotification(Number(lr.user_id), 'Leave Approved', `${lr.ref_code} has been approved.`);
       void sendLeaveDecisionEmail(id, 'APPROVED', comment);
@@ -776,9 +775,9 @@ leaveRouter.post('/:id/exec-decision', requireRole('SENIOR_MGMT'), async (req, r
       );
       await revokeLeaveTokensForStep(id);
       await pool.execute(
-        `INSERT INTO audit_logs (module, record_id, actor_user_id, actor_name, action, comment)
-         VALUES ('leave', ?, ?, ?, 'EXEC_REJECTED', ?)`,
-        [id, user.id, user.name, comment]
+        `INSERT INTO approval_audit_logs (module, record_id, actor_id, action, is_exec_override, comment)
+         VALUES ('leave', ?, ?, 'EXEC_REJECTED', 0, ?)`,
+        [id, user.id, comment]
       );
       await createNotification(Number(lr.user_id), 'Leave Request Rejected', `${lr.ref_code} was rejected by Senior Management.`);
       void sendLeaveDecisionEmail(id, 'REJECTED', comment);
@@ -818,9 +817,9 @@ leaveRouter.post('/:id/cancel', async (req, res, next) => {
     await pool.execute(`UPDATE leave_requests SET status='CANCELLED' WHERE id=?`, [id]);
     await revokeLeaveTokensForStep(id);
     await pool.execute(
-      `INSERT INTO audit_logs (module, record_id, actor_user_id, actor_name, action, comment)
-       VALUES ('leave', ?, ?, ?, 'CANCELLED', 'Cancelled by requester')`,
-      [id, user.id, user.name]
+      `INSERT INTO approval_audit_logs (module, record_id, actor_id, action, is_exec_override, comment)
+       VALUES ('leave', ?, ?, 'CANCELLED', 0, 'Cancelled by requester')`,
+      [id, user.id]
     );
     res.json({ ok: true });
   } catch (err) {
