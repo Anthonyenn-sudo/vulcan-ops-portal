@@ -143,3 +143,78 @@ export interface ProcurementRequest {
   memo: FinanceMemo | null;
   audit: AuditLog[];
 }
+
+export type LeaveType =
+  | 'ANNUAL'
+  | 'SICK'
+  | 'CASUAL'
+  | 'BEREAVEMENT'
+  | 'MATERNITY_PATERNITY'
+  | 'STUDY'
+  | 'UNPAID';
+
+export type LeaveStatus = 'PENDING_ADMIN' | 'PENDING_EXEC' | 'APPROVED' | 'REJECTED' | 'CANCELLED';
+
+export interface LeaveRequest {
+  id: number;
+  ref_code: string;
+  user_id: number;
+  employee_name: string;
+  employee_title: string | null;
+  employee_avatar: string | null;
+  entity_id: number;
+  entity_code: EntityCode;
+  entity_name: string;
+  accent_hex: string;
+  leave_type: LeaveType;
+  start_date: string;
+  end_date: string;
+  working_days: number;
+  reason: string;
+  handover_user_id: number | null;
+  handover_name: string | null;
+  handover_notes: string | null;
+  status: LeaveStatus;
+  admin_approver_name: string | null;
+  admin_decided_at: string | null;
+  admin_comment: string | null;
+  exec_approver_name: string | null;
+  exec_decided_at: string | null;
+  exec_comment: string | null;
+  attachment_name: string | null;
+  has_attachment: boolean;
+  drive_folder_url: string | null;
+  drive_file_url: string | null;
+  stage_due_at: string | null;
+  created_at: string;
+}
+
+export interface LeaveBalance {
+  year: number;
+  annual_days: number;
+  carry_over_days: number;
+  total_entitled: number;
+  used_annual: number;
+  pending_annual: number;
+  remaining_annual: number;
+  used_sick: number;
+  used_other: number;
+}
+
+export interface PublicHoliday {
+  id: number;
+  holiday_date: string;
+  name: string;
+  year: number;
+}
+
+export interface LeaveEntitlementRow {
+  user_id: number;
+  name: string;
+  email: string;
+  annual_days: number;
+  carry_over_days: number;
+  used_annual: number;
+  remaining_annual: number;
+  notes: string | null;
+}

@@ -15,6 +15,7 @@ import { emailRouter } from './routes/email.js';
 import { emailActionsRouter } from './routes/emailActions.js';
 import { driveRouter } from './routes/drive.js';
 import { assistantRouter } from './routes/assistant.js';
+import { leaveRouter } from './routes/leave.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -75,6 +76,7 @@ app.use('/api/email', emailRouter);
 app.use('/api/email-actions', emailActionsRouter);
 app.use('/api/drive', driveRouter);
 app.use('/api/assistant', assistantRouter);
+app.use('/api/leave', leaveRouter);
 
 // Serve compiled frontend in production
 const clientDist = path.resolve(__dirname, '../../client/dist');

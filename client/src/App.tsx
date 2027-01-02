@@ -8,6 +8,7 @@ import { InviteAcceptPage } from './pages/InviteAcceptPage';
 import { HomePage } from './pages/HomePage';
 import { AdminPage } from './pages/AdminPage';
 import { MemosPage } from './pages/MemosPage';
+import { LeavePage } from './pages/LeavePage';
 import { ModulePlaceholder } from './pages/ModulePlaceholder';
 
 function AppRoutes() {
@@ -37,16 +38,7 @@ function AppRoutes() {
         <Route path="/" element={<HomePage />} />
         <Route path="/admin" element={<AdminPage />} />
         <Route path="/memos" element={<MemosPage />} />
-        <Route
-          path="/leave"
-          element={
-            <ModulePlaceholder
-              num="03"
-              title="Leave Management"
-              description="Unified leave balance across all 4 subsidiaries, live overlap visibility, 2-step Admin Manager → Senior Management approval, and Google Calendar sync."
-            />
-          }
-        />
+        <Route path="/leave" element={<LeavePage />} />
         <Route
           path="/tasks"
           element={

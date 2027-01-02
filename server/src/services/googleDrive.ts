@@ -307,3 +307,93 @@ export async function syncQuotesToDrive(requestId: number): Promise<void> {
     console.error('[Drive Sync Quotes Error]', requestId, err instanceof Error ? err.message : err);
   }
 }
+
+/**
+ * Syncs a leave request supporting document (sick note, etc.) into Google Drive:
+ * <RootFolder> / Leave Records / [Year] / [Entity] / [Ref — Employee Name] / [fileName]
+ */
+export async function syncLeaveAttachmentToDrive(leaveId: number): Promise<void> {
+  if (!config.isDriveConfigured()) return;
+  try {
+    const pool = getPool();
+    const [rows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT lr.id, lr.ref_code, lr.leave_type, lr.start_date, lr.attachment_name,
+              lr.attachment_mime, lr.attachment_data, lr.drive_folder_id, lr.drive_folder_url,
+              u.name AS employee_name, e.code AS entity_code
+       FROM leave_requests lr
+       JOIN users u ON u.id = lr.user_id
+       JOIN entities e ON e.id = lr.entity_id
+       WHERE lr.id = ? AND lr.attachment_data IS NOT NULL`,
+      [leaveId]
+    );
+    const lr = rows[0];
+    if (!lr) return;
+
+    const token = await getAccessToken();
+    const year = String(lr.start_date || new Date().toISOString()).slice(0, 4);
+    const entityCode = String(lr.entity_code || 'VCH');
+    const refLabel = String(lr.ref_code || `LV-${year}-${String(leaveId).padStart(4, '0')}`);
+
+    let folderId = lr.drive_folder_id ? String(lr.drive_folder_id) : '';
+    let folderUrl = lr.drive_folder_url ? String(lr.drive_folder_url) : '';
+
+    if (!folderId) {
+      const leaveRoot = await findOrCreateFolder(token, 'Leave Records', config.drive.rootFolderId);
+      const yearFolder = await findOrCreateFolder(token, year, leaveRoot.id);
+      const entityFolder = await findOrCreateFolder(token, entityCode, yearFolder.id);
+      const reqFolder = await findOrCreateFolder(
+        token,
+        sanitizeFolderName(`${refLabel} — ${String(lr.employee_name)}`),
+        entityFolder.id
+      );
+      folderId = reqFolder.id;
+      folderUrl = reqFolder.webViewLink;
+    }
+
+    const rawName = String(lr.attachment_name || 'supporting_document');
+    const cleanFileName =
+      sanitizeFolderName(`${refLabel}_${String(lr.leave_type)}_${rawName}`) || rawName;
+
+    const boundary = `vulcan_leave_${Date.now()}_${Math.random().toString(16).slice(2)}`;
+    const metadata = JSON.stringify({
+      name: cleanFileName,
+      parents: [folderId],
+    });
+    const head = Buffer.from(
+      `--${boundary}\r\n` +
+        `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+        `${metadata}\r\n` +
+        `--${boundary}\r\n` +
+        `Content-Type: ${String(lr.attachment_mime || 'application/octet-stream')}\r\n\r\n`,
+      'utf8'
+    );
+    const tail = Buffer.from(`\r\n--${boundary}--`, 'utf8');
+    const body = Buffer.concat([head, Buffer.from(lr.attachment_data), tail]);
+
+    const res = await fetch(
+      'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink&supportsAllDrives=true',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': `multipart/related; boundary=${boundary}`,
+        },
+        body,
+      }
+    );
+    if (!res.ok) {
+      throw new Error(`Drive leave upload failed (${res.status}): ${(await res.text()).slice(0, 200)}`);
+    }
+    const uploaded = (await res.json()) as { id: string; webViewLink?: string };
+    const fileUrl = uploaded.webViewLink || `https://drive.google.com/file/d/${uploaded.id}/view`;
+
+    await pool.execute(
+      `UPDATE leave_requests
+       SET drive_folder_id = ?, drive_folder_url = ?, drive_file_id = ?, drive_file_url = ?
+       WHERE id = ?`,
+      [folderId, folderUrl, uploaded.id, fileUrl, leaveId]
+    );
+  } catch (err) {
+    console.error('[Drive Sync Leave Error]', leaveId, err instanceof Error ? err.message : err);
+  }
+}
