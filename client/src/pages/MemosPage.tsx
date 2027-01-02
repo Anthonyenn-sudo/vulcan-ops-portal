@@ -12,6 +12,7 @@ import {
   LockSimple,
   Plus,
   Receipt,
+  Sparkle,
   WarningCircle,
 } from '@phosphor-icons/react';
 import { useApp } from '../context/AppContext';
@@ -27,6 +28,7 @@ import {
 } from '../lib/utils';
 import type { CostType, EntityCode, MemoCategory, ProcurementRequest, ProcurementStatus } from '../types';
 import { ResponsiveSheet } from '../components/ResponsiveSheet';
+import { VulcanAssistantSheet } from '../components/VulcanAssistantSheet';
 
 interface ProcurementPayload {
   items: ProcurementRequest[];
@@ -130,6 +132,11 @@ export function MemosPage() {
   const [costTypeFilter, setCostTypeFilter] = useState<string>('ALL');
   const [selected, setSelected] = useState<ProcurementRequest | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
+  const [aiOpen, setAiOpen] = useState(false);
+  const [aiFocusId, setAiFocusId] = useState<number | null>(null);
+  const [aiFocusTitle, setAiFocusTitle] = useState<string | null>(null);
+  const [aiInlinePrompt, setAiInlinePrompt] = useState('');
+  const [aiInitialQuestion, setAiInitialQuestion] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   // Detail action states
@@ -856,36 +863,46 @@ export function MemosPage() {
               Welcome, {user?.name.split(' ')[0]}
             </h2>
             <p className="mt-1 text-xs text-slate-500">
-              What procurement action do you need today?
+              Ask Vulcan AI about spend, overdue memos, or vendor quotes.
             </p>
           </div>
 
-          <div className="mt-4 flex w-full flex-wrap justify-center gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                setEntityId(entities[0]?.id ?? 1);
-                setCreateOpen(true);
-              }}
-              className="min-h-[38px] rounded-full bg-[#064E3B] px-4 text-xs font-semibold text-white hover:bg-[#053d2b]"
-            >
-              + New Request
-            </button>
-            <button
-              type="button"
-              onClick={() => setStatusFilter('PENDING_GM_APPROVAL')}
-              className="min-h-[38px] rounded-full bg-slate-100 px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-200"
-            >
-              GM Queue ({data?.stageCounts.PENDING_GM_APPROVAL ?? 0})
-            </button>
-            <button
-              type="button"
-              onClick={() => setStatusFilter('PAID_CLOSED')}
-              className="min-h-[38px] rounded-full bg-slate-100 px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-200"
-            >
-              Paid ({data?.stageCounts.PAID_CLOSED ?? 0})
-            </button>
-          </div>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              setAiFocusId(null);
+              setAiFocusTitle(null);
+              setAiInitialQuestion(aiInlinePrompt.trim() || null);
+              setAiInlinePrompt('');
+              setAiOpen(true);
+            }}
+            className="mt-4 w-full space-y-2.5"
+          >
+            <input
+              value={aiInlinePrompt}
+              onChange={(e) => setAiInlinePrompt(e.target.value)}
+              placeholder="Ask Vulcan AI anything…"
+              className="min-h-[42px] w-full rounded-full border border-slate-200 bg-slate-50 px-4 text-xs outline-none focus:border-[#064E3B] focus:bg-white"
+            />
+            <div className="flex w-full flex-wrap justify-center gap-2">
+              <button
+                type="submit"
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full bg-[#064E3B] px-4 text-xs font-semibold text-white hover:bg-[#053d2b]"
+              >
+                <Sparkle size={14} weight="fill" /> Ask Vulcan AI
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setEntityId(entities[0]?.id ?? 1);
+                  setCreateOpen(true);
+                }}
+                className="min-h-[38px] rounded-full bg-slate-100 px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-200"
+              >
+                + New Request
+              </button>
+            </div>
+          </form>
         </section>
       </div>
 
@@ -943,6 +960,18 @@ export function MemosPage() {
                   <LockSimple size={12} weight="fill" /> Locked
                 </span>
               )}
+              <button
+                type="button"
+                onClick={() => {
+                  setAiFocusId(selected.id);
+                  setAiFocusTitle(selected.title);
+                  setAiInitialQuestion(null);
+                  setAiOpen(true);
+                }}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full bg-emerald-50 px-3.5 text-xs font-semibold text-[#064E3B] ring-1 ring-emerald-200 hover:bg-emerald-100"
+              >
+                <Sparkle size={14} weight="fill" /> Ask AI
+              </button>
               {selected.drive_folder_url && (
                 <a
                   href={selected.drive_folder_url}
@@ -1538,6 +1567,17 @@ export function MemosPage() {
           </div>
         </form>
       </ResponsiveSheet>
+
+      <VulcanAssistantSheet
+        open={aiOpen}
+        onOpenChange={(v) => {
+          setAiOpen(v);
+          if (!v) setAiInitialQuestion(null);
+        }}
+        focusRequestId={aiFocusId}
+        focusTitle={aiFocusTitle}
+        initialQuestion={aiInitialQuestion}
+      />
     </div>
   );
 }

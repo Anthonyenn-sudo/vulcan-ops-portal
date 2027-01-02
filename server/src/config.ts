@@ -52,6 +52,13 @@ export const config = {
         this.drive.serviceAccountPrivateKey
     );
   },
+  gemini: {
+    apiKey: (process.env.GEMINI_API_KEY ?? '').trim(),
+    model: (process.env.GEMINI_MODEL ?? 'gemini-2.5-flash').trim(),
+  },
+  isGeminiConfigured(): boolean {
+    return Boolean(this.gemini.apiKey);
+  },
   sessionCookieName: process.env.SESSION_COOKIE_NAME ?? 'vulcan_session',
   sessionMaxAgeMs: 1000 * 60 * 60 * 24 * 7, // 7 days
   googleClientId: process.env.GOOGLE_CLIENT_ID || DEFAULT_GOOGLE_CLIENT_ID,
