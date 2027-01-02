@@ -256,28 +256,98 @@ export async function askVulcanAssistant(opts: {
     },
   ];
 
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    config.gemini.model
-  )}:generateContent?key=${encodeURIComponent(config.gemini.apiKey)}`;
+  const candidateModels = Array.from(
+    new Set([
+      config.gemini.model,
+      'gemini-2.5-flash',
+      'gemini-2.0-flash',
+      'gemini-2.0-flash-lite',
+      'gemini-1.5-flash',
+    ])
+  );
 
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      systemInstruction,
-      contents,
-      generationConfig: {
-        temperature: 0.25,
-        maxOutputTokens: 1024,
-      },
-    }),
+  const payloadBody = JSON.stringify({
+    systemInstruction,
+    contents,
+    generationConfig: {
+      temperature: 0.25,
+      maxOutputTokens: 1024,
+    },
   });
 
-  if (!res.ok) {
-    const errText = await res.text();
-    console.error('[Gemini API Error]', res.status, errText.slice(0, 400));
+  let usedModel = candidateModels[0];
+  let res: Response | null = null;
+  let lastErrorText = '';
+
+  for (const model of candidateModels) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      model
+    )}:generateContent?key=${encodeURIComponent(config.gemini.apiKey)}`;
+    const attempt = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: payloadBody,
+    });
+    if (attempt.ok) {
+      res = attempt;
+      usedModel = model;
+      break;
+    }
+    lastErrorText = await attempt.text();
+    console.error(`[Gemini API Error] model=${model} status=${attempt.status}`, lastErrorText.slice(0, 300));
+    // Only fall back to another model on 404 (model not found/available)
+    if (attempt.status !== 404) {
+      throw Object.assign(
+        new Error(`Gemini API error (${attempt.status}): ${lastErrorText.slice(0, 180)}`),
+        { status: 502 }
+      );
+    }
+  }
+
+  // Last resort: query Google's ListModels endpoint for this key to pick an active flash model
+  if (!res) {
+    try {
+      const listRes = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(
+          config.gemini.apiKey
+        )}`
+      );
+      if (listRes.ok) {
+        const listJson = (await listRes.json()) as {
+          models?: { name: string; supportedGenerationMethods?: string[] }[];
+        };
+        const available = (listJson.models ?? [])
+          .filter((m) => m.supportedGenerationMethods?.includes('generateContent'))
+          .map((m) => m.name.replace(/^models\//, ''));
+        const picked =
+          available.find((n) => n.includes('flash') && !n.includes('tts') && !n.includes('image')) ||
+          available.find((n) => n.startsWith('gemini-')) ||
+          available[0];
+        if (picked) {
+          const fallbackUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+            picked
+          )}:generateContent?key=${encodeURIComponent(config.gemini.apiKey)}`;
+          const fallbackRes = await fetch(fallbackUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: payloadBody,
+          });
+          if (fallbackRes.ok) {
+            res = fallbackRes;
+            usedModel = picked;
+          } else {
+            lastErrorText = await fallbackRes.text();
+          }
+        }
+      }
+    } catch (e) {
+      console.error('[Gemini ListModels Error]', e);
+    }
+  }
+
+  if (!res) {
     throw Object.assign(
-      new Error(`Gemini API error (${res.status}). Check GEMINI_API_KEY and quota.`),
+      new Error(`Gemini API error (404): no available model found. Details: ${lastErrorText.slice(0, 180)}`),
       { status: 502 }
     );
   }
@@ -294,7 +364,7 @@ export async function askVulcanAssistant(opts: {
   return {
     answer,
     sources,
-    model: config.gemini.model,
+    model: usedModel,
     docsAttached: inlineParts.length,
   };
 }
