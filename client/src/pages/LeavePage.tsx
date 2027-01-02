@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   ArrowSquareOut,
   CalendarBlank,
@@ -6,7 +7,9 @@ import {
   CaretRight,
   CheckCircle,
   Clock,
+  DownloadSimple,
   FileArrowUp,
+  FilePdf,
   Plus,
   Trash,
   UsersThree,
@@ -40,6 +43,7 @@ interface LeavePayload {
     onLeaveToday: number;
   };
   year: number;
+  calendarSyncedConfigured?: boolean;
 }
 
 const LEAVE_TYPE_META: Record<
@@ -131,8 +135,19 @@ function countClientWorkingDays(start: string, end: string, holidaySet: Set<stri
   return count;
 }
 
+function buildGoogleCalendarTemplateUrl(lv: LeaveRequest): string {
+  const start = lv.start_date.replace(/-/g, '');
+  const endDt = new Date(`${lv.end_date}T00:00:00Z`);
+  endDt.setUTCDate(endDt.getUTCDate() + 1);
+  const end = endDt.toISOString().slice(0, 10).replace(/-/g, '');
+  const title = `[${lv.entity_code}] ${lv.employee_name} — ${LEAVE_TYPE_META[lv.leave_type].label}`;
+  const details = `Ref: ${lv.ref_code}\nWorking Days: ${lv.working_days}${lv.handover_name ? `\nHandover Cover: ${lv.handover_name}` : ''}`;
+  return `https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent(title)}&dates=${start}/${end}&details=${encodeURIComponent(details)}`;
+}
+
 export function LeavePage() {
   const { user, entities, entityFilter, toast } = useApp();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [data, setData] = useState<LeavePayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState<'CALENDAR' | 'REQUESTS' | 'MINE' | 'MANAGE'>('CALENDAR');
@@ -162,14 +177,19 @@ export function LeavePage() {
   const [leaveType, setLeaveType] = useState<LeaveType>('ANNUAL');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
+  const [dayPart, setDayPart] = useState<'FULL' | 'HALF_AM' | 'HALF_PM'>('FULL');
+  const [pickingEnd, setPickingEnd] = useState(false);
   const [reason, setReason] = useState('');
   const [handoverUserId, setHandoverUserId] = useState<string>('');
   const [handoverNotes, setHandoverNotes] = useState('');
   const [docFile, setDocFile] = useState<File | null>(null);
 
-  // Decision state
+  // Decision & Admin Recall state
   const [decisionNote, setDecisionNote] = useState('');
   const [extraDoc, setExtraDoc] = useState<File | null>(null);
+  const [recallMode, setRecallMode] = useState<'CANCEL' | 'EARLY_RETURN'>('CANCEL');
+  const [recallEndDate, setRecallEndDate] = useState('');
+  const [recallReason, setRecallReason] = useState('');
 
   // Admin holiday/entitlement state
   const [newHolidayDate, setNewHolidayDate] = useState('');
@@ -179,6 +199,7 @@ export function LeavePage() {
   const isAdmin = hasRole(user?.roles, 'ADMIN');
   const isExec = hasRole(user?.roles, 'SENIOR_MGMT');
   const canManage = hasRole(user?.roles, 'ADMIN', 'SYS_ADMIN');
+  const canExport = hasRole(user?.roles, 'ADMIN', 'FINANCE', 'SYS_ADMIN', 'SENIOR_MGMT');
 
   const load = useCallback(
     async (silent = false) => {
@@ -208,6 +229,23 @@ export function LeavePage() {
     return () => window.removeEventListener('focus', onFocus);
   }, [load]);
 
+  // Open detail sheet automatically when navigated via ?id=<leaveId> (from bell or email)
+  useEffect(() => {
+    const qId = Number(searchParams.get('id'));
+    if (!qId || !data?.items) return;
+    const found = data.items.find((i) => i.id === qId);
+    if (found) {
+      setDecisionNote('');
+      setRecallReason('');
+      setSelected(found);
+      setSearchParams((prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete('id');
+        return next;
+      }, { replace: true });
+    }
+  }, [data?.items, searchParams, setSearchParams]);
+
   const holidayMap = useMemo(() => {
     const map = new Map<string, string>();
     for (const h of data?.holidays ?? []) {
@@ -218,10 +256,12 @@ export function LeavePage() {
 
   const holidaySet = useMemo(() => new Set(holidayMap.keys()), [holidayMap]);
 
-  const liveWorkingDays = useMemo(
-    () => countClientWorkingDays(startDate, endDate, holidaySet),
-    [startDate, endDate, holidaySet]
-  );
+  const liveWorkingDays = useMemo(() => {
+    const effEnd = endDate || startDate;
+    const base = countClientWorkingDays(startDate, effEnd, holidaySet);
+    if (startDate && effEnd === startDate && dayPart !== 'FULL' && base === 1) return 0.5;
+    return base;
+  }, [dayPart, endDate, holidaySet, startDate]);
 
   const needsSickNote = leaveType === 'SICK' && liveWorkingDays > 2;
   const isUnavoidable = UNAVOIDABLE_TYPES.includes(leaveType);
@@ -344,11 +384,17 @@ export function LeavePage() {
       toast('Date blocked', `${names} in this subsidiary is already off on ${iso}.`, 'error');
       return;
     }
-    if (!startDate || (startDate && endDate)) {
+    if (!startDate || !pickingEnd) {
       setStartDate(iso);
-      setEndDate('');
+      setEndDate(iso);
+      setPickingEnd(true);
     } else if (iso < startDate) {
       setStartDate(iso);
+      setEndDate(iso);
+      setPickingEnd(true);
+    } else if (iso === startDate) {
+      setEndDate(iso);
+      setPickingEnd(false);
     } else {
       // Check every day in range for self-overlap (ALWAYS blocked) & colleague overlap (planned leave)
       const s = new Date(`${startDate}T00:00:00Z`);
@@ -381,6 +427,8 @@ export function LeavePage() {
         guard += 1;
       }
       setEndDate(iso);
+      setDayPart('FULL');
+      setPickingEnd(false);
     }
   };
 
@@ -474,6 +522,8 @@ export function LeavePage() {
     setLeaveType('ANNUAL');
     setStartDate('');
     setEndDate('');
+    setDayPart('FULL');
+    setPickingEnd(false);
     setReason('');
     setHandoverUserId('');
     setHandoverNotes('');
@@ -483,7 +533,8 @@ export function LeavePage() {
   const handleSubmitLeave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (busy) return;
-    if (!startDate || !endDate) {
+    const effEnd = endDate || startDate;
+    if (!startDate || !effEnd) {
       toast('Select dates', 'Please choose start and end dates.', 'error');
       return;
     }
@@ -497,7 +548,8 @@ export function LeavePage() {
       fd.append('entity_id', String(formEntityId));
       fd.append('leave_type', leaveType);
       fd.append('start_date', startDate);
-      fd.append('end_date', endDate);
+      fd.append('end_date', effEnd);
+      fd.append('day_part', startDate === effEnd ? dayPart : 'FULL');
       fd.append('reason', reason);
       if (handoverUserId) fd.append('handover_user_id', handoverUserId);
       if (handoverNotes) fd.append('handover_notes', handoverNotes);
@@ -551,6 +603,41 @@ export function LeavePage() {
       await load(true);
     } catch (err) {
       toast('Cancel failed', err instanceof Error ? err.message : undefined, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRecall = async () => {
+    if (!selected) return;
+    if (!recallReason.trim()) {
+      toast('Reason required', 'Please explain why this approved leave is being recalled or shortened.', 'error');
+      return;
+    }
+    if (recallMode === 'EARLY_RETURN' && !recallEndDate) {
+      toast('End date required', 'Select the new earlier end date.', 'error');
+      return;
+    }
+    setBusy(true);
+    try {
+      await api(`/api/leave/${selected.id}/recall`, {
+        method: 'POST',
+        body: JSON.stringify({
+          mode: recallMode,
+          new_end_date: recallMode === 'EARLY_RETURN' ? recallEndDate : undefined,
+          reason: recallReason.trim(),
+        }),
+      });
+      toast(
+        recallMode === 'CANCEL' ? 'Approved leave recalled' : 'Early return recorded',
+        `${selected.ref_code} updated & leave balance restored.`
+      );
+      setSelected(null);
+      setRecallReason('');
+      setRecallEndDate('');
+      await load(true);
+    } catch (err) {
+      toast('Recall failed', err instanceof Error ? err.message : undefined, 'error');
     } finally {
       setBusy(false);
     }
@@ -826,7 +913,8 @@ export function LeavePage() {
                             }
                             resetCreateForm();
                             setStartDate(d.iso);
-                            setEndDate('');
+                            setEndDate(d.iso);
+                            setPickingEnd(true);
                             setPickerDate({ year: viewDate.year, month: viewDate.month });
                             setCreateOpen(true);
                           }}
@@ -1048,6 +1136,14 @@ export function LeavePage() {
                   Reset
                 </button>
               )}
+              {canExport && tab === 'REQUESTS' && (
+                <a
+                  href={`/api/leave/export.csv?kind=requests&year=${viewDate.year}&entity=${entitySel}`}
+                  className="inline-flex min-h-[34px] items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  <DownloadSimple size={13} /> CSV
+                </a>
+              )}
             </div>
           </div>
 
@@ -1106,10 +1202,22 @@ export function LeavePage() {
       {tab === 'MANAGE' && canManage && (
         <div className="grid gap-4 lg:grid-cols-2">
           <section className="rounded-[24px] bg-white p-5 shadow-[0_10px_30px_-16px_rgba(15,23,42,0.14)] ring-1 ring-slate-200/70">
-            <h2 className="font-[var(--font-display)] text-lg font-bold text-slate-900">
-              Employee Entitlements ({viewDate.year})
-            </h2>
-            <p className="text-xs text-slate-500">Default is 21 working days/yr. Override individual allowances or carry-over below.</p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-[var(--font-display)] text-lg font-bold text-slate-900">
+                  Employee Entitlements ({viewDate.year})
+                </h2>
+                <p className="text-xs text-slate-500">Default is 21 working days/yr. Override individual allowances or carry-over below.</p>
+              </div>
+              {canExport && (
+                <a
+                  href={`/api/leave/export.csv?kind=balances&year=${viewDate.year}`}
+                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+                >
+                  <DownloadSimple size={14} /> Payroll CSV
+                </a>
+              )}
+            </div>
             <div className="mt-4 divide-y divide-slate-100">
               {(data?.entitlements ?? []).map((row) => {
                 const draft = editEnt[row.user_id];
@@ -1381,20 +1489,52 @@ export function LeavePage() {
             </div>
           </div>
 
-          {startDate && endDate && (
-            <div className="rounded-xl bg-slate-50 px-3.5 py-2.5 text-xs text-slate-700 ring-1 ring-slate-200">
-              <strong>{liveWorkingDays} working day(s)</strong>{' '}
-              <span className="text-slate-500">(weekends & Ghana holidays excluded)</span>
-              {leaveType === 'ANNUAL' && balance && liveWorkingDays > balance.remaining_annual && (
-                <p className="mt-1 font-semibold text-rose-600">
-                  Exceeds your remaining balance of {balance.remaining_annual} day(s).
-                </p>
+          {startDate && (
+            <div className="space-y-2.5">
+              {/* Half-Day selector when booking a single day */}
+              {(!endDate || startDate === endDate) && (
+                <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2">
+                  <span className="text-xs font-semibold text-slate-700">Duration</span>
+                  <div className="flex items-center rounded-full bg-slate-100 p-0.5 text-[11px] font-semibold">
+                    {(
+                      [
+                        { id: 'FULL', label: 'Full Day (1d)' },
+                        { id: 'HALF_AM', label: 'Morning (0.5d)' },
+                        { id: 'HALF_PM', label: 'Afternoon (0.5d)' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setDayPart(opt.id)}
+                        className={cn(
+                          'rounded-full px-2.5 py-1 transition',
+                          dayPart === opt.id
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-500 hover:text-slate-800'
+                        )}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               )}
-              {rangeConflicts.length > 0 && isUnavoidable && (
-                <p className="mt-1 font-semibold text-amber-800">
-                  Overlap warning: {rangeConflicts.map((c) => `${c.employee_name} (${c.ref_code})`).join(', ')} is also scheduled off. Allowed for urgent/unavoidable leave — Admin & Senior Management will be notified.
-                </p>
-              )}
+
+              <div className="rounded-xl bg-slate-50 px-3.5 py-2.5 text-xs text-slate-700 ring-1 ring-slate-200">
+                <strong>{liveWorkingDays} working day(s)</strong>{' '}
+                <span className="text-slate-500">(weekends & Ghana holidays excluded)</span>
+                {leaveType === 'ANNUAL' && balance && liveWorkingDays > balance.remaining_annual && (
+                  <p className="mt-1 font-semibold text-rose-600">
+                    Exceeds your remaining balance of {balance.remaining_annual} day(s).
+                  </p>
+                )}
+                {rangeConflicts.length > 0 && isUnavoidable && (
+                  <p className="mt-1 font-semibold text-amber-800">
+                    Overlap warning: {rangeConflicts.map((c) => `${c.employee_name} (${c.ref_code})`).join(', ')} is also scheduled off. Allowed for urgent/unavoidable leave — Admin & Senior Management will be notified.
+                  </p>
+                )}
+              </div>
             </div>
           )}
 
@@ -1514,7 +1654,52 @@ export function LeavePage() {
                   {selected.exec_comment ? ` — "${selected.exec_comment}"` : ''}
                 </p>
               )}
+              {selected.day_part && selected.day_part !== 'FULL' && (
+                <p>
+                  <strong>Half-Day Slot:</strong> {selected.day_part === 'HALF_AM' ? 'Morning (0.5d)' : 'Afternoon (0.5d)'}
+                </p>
+              )}
+              {selected.recall_reason && (
+                <p className="text-amber-800">
+                  <strong>Admin Recall / Update:</strong> {selected.recall_reason}
+                </p>
+              )}
             </div>
+
+            {/* Official Approval Slip PDF & Google Calendar (for APPROVED requests) */}
+            {selected.status === 'APPROVED' && (
+              <div className="space-y-2 rounded-2xl border border-emerald-200 bg-emerald-50/50 p-4">
+                <p className="text-xs font-bold text-emerald-950">Official Approval & Calendar</p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <a
+                    href={`/api/leave/${selected.id}/approval-pdf`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[#064E3B] px-3.5 text-xs font-semibold text-white hover:bg-[#053d2b]"
+                  >
+                    <FilePdf size={15} weight="fill" /> View Approval Slip PDF
+                  </a>
+                  {selected.approval_pdf_drive_url && (
+                    <a
+                      href={selected.approval_pdf_drive_url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-white px-3 text-xs font-semibold text-[#064E3B] ring-1 ring-emerald-200 hover:bg-emerald-50"
+                    >
+                      <ArrowSquareOut size={14} /> PDF on Google Drive
+                    </a>
+                  )}
+                  <a
+                    href={selected.gcal_event_url || buildGoogleCalendarTemplateUrl(selected)}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-white px-3 text-xs font-semibold text-slate-700 ring-1 ring-slate-200 hover:bg-slate-50"
+                  >
+                    <CalendarBlank size={14} /> {selected.gcal_event_url ? 'View on Google Calendar' : 'Add to Google Calendar'}
+                  </a>
+                </div>
+              </div>
+            )}
 
             {/* Supporting Document & Google Drive */}
             <div className="space-y-2">
@@ -1628,6 +1813,69 @@ export function LeavePage() {
                     Reject
                   </button>
                 </div>
+              </div>
+            )}
+
+            {/* Admin Recall / Early Return for APPROVED Leave */}
+            {selected.status === 'APPROVED' && canManage && (
+              <div className="space-y-3 rounded-2xl border border-amber-200 bg-amber-50/60 p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs font-bold text-amber-950">Admin Override — Recall or Early Return</p>
+                  <div className="flex rounded-full bg-white p-0.5 text-[10px] font-semibold ring-1 ring-amber-200">
+                    <button
+                      type="button"
+                      onClick={() => setRecallMode('CANCEL')}
+                      className={cn(
+                        'rounded-full px-2.5 py-0.5',
+                        recallMode === 'CANCEL' ? 'bg-rose-600 text-white' : 'text-slate-600'
+                      )}
+                    >
+                      Full Cancel
+                    </button>
+                    {selected.start_date < selected.end_date && (
+                      <button
+                        type="button"
+                        onClick={() => setRecallMode('EARLY_RETURN')}
+                        className={cn(
+                          'rounded-full px-2.5 py-0.5',
+                          recallMode === 'EARLY_RETURN' ? 'bg-amber-600 text-white' : 'text-slate-600'
+                        )}
+                      >
+                        Early Return
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {recallMode === 'EARLY_RETURN' && (
+                  <label className="block text-xs font-semibold text-amber-900">
+                    New Last Day of Leave (before {selected.end_date})
+                    <input
+                      type="date"
+                      min={selected.start_date}
+                      max={selected.end_date}
+                      value={recallEndDate}
+                      onChange={(e) => setRecallEndDate(e.target.value)}
+                      className="mt-1 min-h-[38px] w-full rounded-xl border border-amber-200 bg-white px-3 text-xs"
+                    />
+                  </label>
+                )}
+                <textarea
+                  rows={2}
+                  value={recallReason}
+                  onChange={(e) => setRecallReason(e.target.value)}
+                  placeholder="Required reason (e.g. Recalled early for site mobilization; unused days restored)…"
+                  className="w-full rounded-xl border border-amber-200 bg-white p-2.5 text-xs outline-none focus:border-[#064E3B]"
+                />
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleRecall()}
+                  className="min-h-[38px] w-full rounded-xl bg-amber-700 text-xs font-bold text-white hover:bg-amber-800"
+                >
+                  {recallMode === 'CANCEL'
+                    ? 'Recall & Restore Full Balance'
+                    : 'Confirm Early Return & Restore Unused Days'}
+                </button>
               </div>
             )}
 

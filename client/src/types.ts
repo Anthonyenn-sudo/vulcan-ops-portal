@@ -170,6 +170,7 @@ export interface LeaveRequest {
   start_date: string;
   end_date: string;
   working_days: number;
+  day_part?: 'FULL' | 'HALF_AM' | 'HALF_PM';
   reason: string;
   handover_user_id: number | null;
   handover_name: string | null;
@@ -181,10 +182,15 @@ export interface LeaveRequest {
   exec_approver_name: string | null;
   exec_decided_at: string | null;
   exec_comment: string | null;
+  recalled_at?: string | null;
+  recall_reason?: string | null;
   attachment_name: string | null;
   has_attachment: boolean;
+  has_approval_pdf?: boolean;
   drive_folder_url: string | null;
   drive_file_url: string | null;
+  approval_pdf_drive_url?: string | null;
+  gcal_event_url?: string | null;
   stage_due_at: string | null;
   created_at: string;
 }

@@ -52,6 +52,16 @@ export const config = {
         this.drive.serviceAccountPrivateKey
     );
   },
+  calendar: {
+    calendarId: (process.env.GOOGLE_CALENDAR_ID ?? '').trim(),
+  },
+  isCalendarConfigured(): boolean {
+    return Boolean(
+      this.calendar.calendarId &&
+        this.drive.serviceAccountEmail &&
+        this.drive.serviceAccountPrivateKey
+    );
+  },
   gemini: {
     apiKey: (process.env.GEMINI_API_KEY ?? '').trim(),
     model: (process.env.GEMINI_MODEL ?? 'gemini-2.5-flash').trim(),

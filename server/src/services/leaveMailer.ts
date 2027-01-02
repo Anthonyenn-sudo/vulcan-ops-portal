@@ -251,3 +251,59 @@ export async function sendLeaveDecisionEmail(
     }).catch((err) => console.error('[Leave Mail Cover Error]', err));
   }
 }
+
+/**
+ * Notify employee (and handover cover if assigned) when Admin recalls or shortens an approved leave.
+ */
+export async function sendLeaveRecallEmail(
+  leaveId: number,
+  mode: 'CANCEL' | 'EARLY_RETURN',
+  reason: string
+): Promise<void> {
+  const lr = await loadLeaveForEmail(leaveId);
+  if (!lr) return;
+
+  const isCancel = mode === 'CANCEL';
+  const html = wrapEmail(
+    isApprovedHeadline(isCancel),
+    `${lr.ref_code} · Updated by Admin`,
+    `<p style="font-size:14px;margin:0 0 12px;">Hi ${esc(String(lr.employee_name).split(' ')[0])},</p>
+     <p style="font-size:13px;color:#334155;margin:0 0 12px;">
+       ${
+         isCancel
+           ? 'Your previously approved leave has been <strong>recalled / cancelled</strong> by Admin. Your full leave balance has been restored and those dates are open again.'
+           : `Your approved leave has been <strong>shortened (Early Return)</strong> by Admin. Updated dates: <strong>${esc(toDateOnlyString(lr.start_date))} → ${esc(toDateOnlyString(lr.end_date))}</strong> (${esc(lr.working_days)} working day(s)). Unused leave days have been restored to your balance.`
+       }
+     </p>
+     <p style="background:#fffbeb;border-left:3px solid #d97706;padding:8px 12px;font-size:12px;color:#92400e;margin:0 0 12px;"><strong>Reason:</strong> ${esc(reason)}</p>
+     ${detailsTableHtml(lr, null)}`
+  );
+
+  await sendLoggedEmail({
+    module: 'leave',
+    recordId: leaveId,
+    stageKey: `RECALL_${mode}`,
+    reminderType: 'INSTANT',
+    to: String(lr.employee_email),
+    subject: `[Leave ${isCancel ? 'Recalled' : 'Updated — Early Return'}] ${lr.ref_code}`,
+    html,
+    skipDedupe: true,
+  }).catch((err) => console.error('[Leave Recall Mail Error]', err));
+
+  if (lr.handover_email) {
+    await sendLoggedEmail({
+      module: 'leave',
+      recordId: leaveId,
+      stageKey: `RECALL_COVER_${mode}`,
+      reminderType: 'INSTANT',
+      to: String(lr.handover_email),
+      subject: `[Handover Update] ${lr.employee_name} (${lr.ref_code})`,
+      html,
+      skipDedupe: true,
+    }).catch(() => {});
+  }
+}
+
+function isApprovedHeadline(isCancel: boolean): string {
+  return isCancel ? 'Approved Leave Recalled / Cancelled' : 'Approved Leave Shortened (Early Return)';
+}

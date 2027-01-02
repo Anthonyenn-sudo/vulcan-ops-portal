@@ -5,6 +5,8 @@ import { getPool } from '../db/pool.js';
 import { hasRole, requireAuth, requireRole } from '../middleware/auth.js';
 import { computeStageDueAt, toSqlDateTime } from '../services/sla.js';
 import { syncLeaveAttachmentToDrive } from '../services/googleDrive.js';
+import { generateAndPersistLeaveApprovalPdf } from '../services/leavePdf.js';
+import { deleteLeaveFromGoogleCalendar, syncLeaveToGoogleCalendar } from '../services/googleCalendar.js';
 import {
   calculateWorkingDays,
   DEFAULT_ANNUAL_DAYS,
@@ -19,6 +21,7 @@ import {
   revokeLeaveTokensForStep,
   sendLeaveDecisionEmail,
   sendLeaveForwardedToExec,
+  sendLeaveRecallEmail,
   sendLeaveSubmittedToAdmin,
 } from '../services/leaveMailer.js';
 import { config } from '../config.js';
@@ -98,6 +101,7 @@ function serializeLeaveRow(r: mysql.RowDataPacket) {
     start_date: toDateOnlyString(r.start_date),
     end_date: toDateOnlyString(r.end_date),
     working_days: Number(r.working_days || 0),
+    day_part: String(r.day_part || 'FULL') as 'FULL' | 'HALF_AM' | 'HALF_PM',
     reason: String(r.reason || ''),
     handover_user_id: r.handover_user_id ? Number(r.handover_user_id) : null,
     handover_name: r.handover_name ? String(r.handover_name) : null,
@@ -109,10 +113,15 @@ function serializeLeaveRow(r: mysql.RowDataPacket) {
     exec_approver_name: r.exec_approver_name ? String(r.exec_approver_name) : null,
     exec_decided_at: r.exec_decided_at ? String(r.exec_decided_at) : null,
     exec_comment: r.exec_comment ? String(r.exec_comment) : null,
+    recalled_at: r.recalled_at ? String(r.recalled_at) : null,
+    recall_reason: r.recall_reason ? String(r.recall_reason) : null,
     attachment_name: r.attachment_name ? String(r.attachment_name) : null,
     has_attachment: Boolean(r.has_attachment),
+    has_approval_pdf: Boolean(r.has_approval_pdf),
     drive_folder_url: r.drive_folder_url ? String(r.drive_folder_url) : null,
     drive_file_url: r.drive_file_url ? String(r.drive_file_url) : null,
+    approval_pdf_drive_url: r.approval_pdf_drive_url ? String(r.approval_pdf_drive_url) : null,
+    gcal_event_url: r.gcal_event_url ? String(r.gcal_event_url) : null,
     stage_due_at: r.stage_due_at ? String(r.stage_due_at) : null,
     created_at: String(r.created_at),
   };
@@ -280,8 +289,10 @@ leaveRouter.post('/email-action/execute', async (req, res, next) => {
           [leaveId, actorId ?? Number(row.owner_id), comment || 'Approved via email']
         );
         createNotification(Number(row.owner_id), 'Leave Approved', `${row.ref_code} has received final approval.`);
+        void generateAndPersistLeaveApprovalPdf(leaveId);
+        void syncLeaveToGoogleCalendar(leaveId);
         void sendLeaveDecisionEmail(leaveId, 'APPROVED', comment);
-        res.send(htmlPage('Leave Approved', `<span class="badge">Approved</span><h1>Leave Request Approved</h1><p>${esc(row.ref_code)} is now approved. The employee and handover contact have been notified.</p><a class="link" href="${config.appUrl}/leave">Open Leave Tracker →</a>`));
+        res.send(htmlPage('Leave Approved', `<span class="badge">Approved</span><h1>Leave Request Approved</h1><p>${esc(row.ref_code)} is now approved. Official approval PDF synced to Drive, and the employee &amp; handover contact have been notified.</p><a class="link" href="${config.appUrl}/leave">Open Leave Tracker →</a>`));
         return;
       } else {
         await pool.execute(
@@ -339,10 +350,13 @@ leaveRouter.get('/', async (req, res, next) => {
 
     const [rows] = await pool.query<mysql.RowDataPacket[]>(
       `SELECT lr.id, lr.ref_code, lr.user_id, lr.entity_id, lr.leave_type, lr.start_date, lr.end_date,
-              lr.working_days, lr.reason, lr.handover_user_id, lr.handover_notes, lr.status,
+              lr.working_days, lr.day_part, lr.reason, lr.handover_user_id, lr.handover_notes, lr.status,
               lr.admin_decided_at, lr.admin_comment, lr.exec_decided_at, lr.exec_comment,
+              lr.recalled_at, lr.recall_reason,
               lr.attachment_name, (lr.attachment_data IS NOT NULL) AS has_attachment,
-              lr.drive_folder_url, lr.drive_file_url, lr.stage_due_at, lr.created_at,
+              (lr.approval_pdf_data IS NOT NULL) AS has_approval_pdf,
+              lr.drive_folder_url, lr.drive_file_url, lr.approval_pdf_drive_url, lr.gcal_event_url,
+              lr.stage_due_at, lr.created_at,
               u.name AS employee_name, u.job_title AS employee_title, u.avatar_url AS employee_avatar,
               e.code AS entity_code, e.name AS entity_name, e.accent_hex,
               hu.name AS handover_name,
@@ -446,7 +460,199 @@ leaveRouter.get('/', async (req, res, next) => {
       });
     }
 
-    res.json({ items, balance, holidays, users, entitlements, summary, year });
+    res.json({
+      items,
+      balance,
+      holidays,
+      users,
+      entitlements,
+      summary,
+      year,
+      calendarSyncedConfigured: config.isCalendarConfigured(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// CSV Export for HR & Payroll (requests or employee balances including Unpaid Leave)
+leaveRouter.get(
+  '/export.csv',
+  requireRole('ADMIN', 'FINANCE', 'SYS_ADMIN', 'SENIOR_MGMT'),
+  async (req, res, next) => {
+    try {
+      const pool = getPool();
+      const year = Number(req.query.year) || new Date().getUTCFullYear();
+      const kind = String(req.query.kind || 'requests').toLowerCase();
+      const entity = String(req.query.entity || 'ALL').toUpperCase();
+
+      const csvCell = (v: unknown) => {
+        const s = String(v ?? '').replace(/"/g, '""');
+        return /[",\n\r]/.test(s) ? `"${s}"` : s;
+      };
+
+      if (kind === 'balances') {
+        const [rows] = await pool.query<mysql.RowDataPacket[]>(
+          `SELECT u.name, u.primary_email, u.job_title,
+                  COALESCE(le.annual_days, ?) AS annual_days,
+                  COALESCE(le.carry_over_days, 0) AS carry_over_days,
+                  COALESCE((SELECT SUM(working_days) FROM leave_requests lr WHERE lr.user_id = u.id AND YEAR(lr.start_date) = ? AND lr.leave_type = 'ANNUAL' AND lr.status = 'APPROVED'), 0) AS annual_used,
+                  COALESCE((SELECT SUM(working_days) FROM leave_requests lr WHERE lr.user_id = u.id AND YEAR(lr.start_date) = ? AND lr.leave_type = 'SICK' AND lr.status = 'APPROVED'), 0) AS sick_used,
+                  COALESCE((SELECT SUM(working_days) FROM leave_requests lr WHERE lr.user_id = u.id AND YEAR(lr.start_date) = ? AND lr.leave_type = 'UNPAID' AND lr.status = 'APPROVED'), 0) AS unpaid_used,
+                  COALESCE((SELECT SUM(working_days) FROM leave_requests lr WHERE lr.user_id = u.id AND YEAR(lr.start_date) = ? AND lr.leave_type NOT IN ('ANNUAL','SICK','UNPAID') AND lr.status = 'APPROVED'), 0) AS other_used
+           FROM users u
+           LEFT JOIN leave_entitlements le ON le.user_id = u.id AND le.year = ?
+           WHERE u.active = 1
+           ORDER BY u.name ASC`,
+          [DEFAULT_ANNUAL_DAYS, year, year, year, year, year]
+        );
+        const header = [
+          'Employee',
+          'Email',
+          'Job Title',
+          'Year',
+          'Annual Allowance',
+          'Carry Over',
+          'Annual Used',
+          'Annual Remaining',
+          'Sick Days',
+          'Unpaid Days (Payroll)',
+          'Other Leave Days',
+        ];
+        const lines = [header.join(',')];
+        for (const r of rows) {
+          const rem = Math.max(0, Number(r.annual_days) + Number(r.carry_over_days) - Number(r.annual_used));
+          lines.push(
+            [
+              r.name,
+              r.primary_email,
+              r.job_title,
+              year,
+              r.annual_days,
+              r.carry_over_days,
+              r.annual_used,
+              rem,
+              r.sick_used,
+              r.unpaid_used,
+              r.other_used,
+            ]
+              .map(csvCell)
+              .join(',')
+          );
+        }
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="vulcan-leave-balances-${year}.csv"`);
+        res.send(lines.join('\r\n'));
+        return;
+      }
+
+      const params: unknown[] = [year];
+      let entityWhere = '';
+      if (entity !== 'ALL') {
+        entityWhere = 'AND e.code = ?';
+        params.push(entity);
+      }
+
+      const [rows] = await pool.query<mysql.RowDataPacket[]>(
+        `SELECT lr.ref_code, u.name AS employee_name, u.primary_email, e.code AS entity_code,
+                lr.leave_type, lr.start_date, lr.end_date, lr.working_days, lr.day_part,
+                lr.status, hu.name AS handover_name, au.name AS admin_name, eu.name AS exec_name,
+                lr.reason, lr.created_at
+         FROM leave_requests lr
+         JOIN users u ON u.id = lr.user_id
+         JOIN entities e ON e.id = lr.entity_id
+         LEFT JOIN users hu ON hu.id = lr.handover_user_id
+         LEFT JOIN users au ON au.id = lr.admin_approver_id
+         LEFT JOIN users eu ON eu.id = lr.exec_approver_id
+         WHERE YEAR(lr.start_date) = ? ${entityWhere}
+         ORDER BY lr.start_date DESC`,
+        params
+      );
+
+      const header = [
+        'Ref Code',
+        'Employee',
+        'Email',
+        'Subsidiary',
+        'Leave Type',
+        'Start Date',
+        'End Date',
+        'Working Days',
+        'Day Part',
+        'Status',
+        'Handover Cover',
+        'Admin Approver',
+        'Exec Approver',
+        'Reason',
+        'Submitted At',
+      ];
+      const lines = [header.join(',')];
+      for (const r of rows) {
+        lines.push(
+          [
+            r.ref_code,
+            r.employee_name,
+            r.primary_email,
+            r.entity_code,
+            LEAVE_TYPE_LABELS[String(r.leave_type) as LeaveType] ?? r.leave_type,
+            toDateOnlyString(r.start_date),
+            toDateOnlyString(r.end_date),
+            r.working_days,
+            r.day_part || 'FULL',
+            r.status,
+            r.handover_name || '',
+            r.admin_name || '',
+            r.exec_name || '',
+            r.reason,
+            String(r.created_at),
+          ]
+            .map(csvCell)
+            .join(',')
+        );
+      }
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="vulcan-leave-requests-${year}${entity !== 'ALL' ? `-${entity}` : ''}.csv"`
+      );
+      res.send(lines.join('\r\n'));
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// Official Leave Approval Slip PDF (inline preview; auto-generates if missing for approved leave)
+leaveRouter.get('/:id/approval-pdf', async (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    const [rows] = await getPool().query<mysql.RowDataPacket[]>(
+      `SELECT ref_code, status, approval_pdf_data FROM leave_requests WHERE id = ?`,
+      [id]
+    );
+    const row = rows[0];
+    if (!row) {
+      res.status(404).json({ error: 'Leave request not found.' });
+      return;
+    }
+    if (String(row.status) !== 'APPROVED') {
+      res.status(409).json({ error: 'Approval slip is only available once final approval is granted.' });
+      return;
+    }
+    let pdfBuf: Buffer | null = row.approval_pdf_data ? Buffer.from(row.approval_pdf_data) : null;
+    if (!pdfBuf) {
+      pdfBuf = await generateAndPersistLeaveApprovalPdf(id);
+    }
+    if (!pdfBuf) {
+      res.status(500).json({ error: 'Could not generate approval PDF.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader(
+      'Content-Disposition',
+      `inline; filename="${encodeURIComponent(String(row.ref_code || `LV-${id}`))}_Approval_Slip.pdf"`
+    );
+    res.send(pdfBuf);
   } catch (err) {
     next(err);
   }
@@ -501,12 +707,21 @@ leaveRouter.post('/', upload.single('attachment'), async (req, res, next) => {
     }
 
     const holidaySet = await getHolidaySet(startDate, endDate);
-    const workingDays = calculateWorkingDays(startDate, endDate, holidaySet);
+    const rawDayPart = String(req.body.day_part || 'FULL').toUpperCase();
+    const dayPart: 'FULL' | 'HALF_AM' | 'HALF_PM' =
+      startDate === endDate && (rawDayPart === 'HALF_AM' || rawDayPart === 'HALF_PM')
+        ? rawDayPart
+        : 'FULL';
+
+    let workingDays = calculateWorkingDays(startDate, endDate, holidaySet);
     if (workingDays <= 0) {
       res.status(400).json({
         error: 'Selected dates only fall on weekends or public holidays (0 working days).',
       });
       return;
+    }
+    if (dayPart !== 'FULL' && workingDays === 1) {
+      workingDays = 0.5;
     }
 
     // Sick leave > 2 working days requires medical note / supporting document
@@ -596,11 +811,11 @@ leaveRouter.post('/', upload.single('attachment'), async (req, res, next) => {
 
       const [result] = await conn.execute<mysql.ResultSetHeader>(
         `INSERT INTO leave_requests
-          (user_id, entity_id, leave_type, start_date, end_date, working_days, reason,
+          (user_id, entity_id, leave_type, start_date, end_date, working_days, day_part, reason,
            handover_user_id, handover_notes, status,
            attachment_name, attachment_mime, attachment_data,
            stage_entered_at, stage_due_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_ADMIN', ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_ADMIN', ?, ?, ?, ?, ?)`,
         [
           user.id,
           entityId,
@@ -608,6 +823,7 @@ leaveRouter.post('/', upload.single('attachment'), async (req, res, next) => {
           startDate,
           endDate,
           workingDays,
+          dayPart,
           reason,
           handoverUserId || null,
           handoverNotes,
@@ -797,6 +1013,8 @@ leaveRouter.post('/:id/exec-decision', requireRole('SENIOR_MGMT'), async (req, r
         [id, user.id, comment || 'Final approval granted']
       );
       await createNotification(Number(lr.user_id), 'Leave Approved', `${lr.ref_code} has been approved.`);
+      void generateAndPersistLeaveApprovalPdf(id);
+      void syncLeaveToGoogleCalendar(id);
       void sendLeaveDecisionEmail(id, 'APPROVED', comment);
       res.json({ ok: true, status: 'APPROVED' });
       return;
@@ -860,6 +1078,101 @@ leaveRouter.post('/:id/cancel', async (req, res, next) => {
       [id, user.id]
     );
     res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Admin/SYS_ADMIN: Recall (Cancel) or Early Return (Shorten) an APPROVED leave — restores balance & frees dates
+leaveRouter.post('/:id/recall', requireRole('ADMIN', 'SYS_ADMIN'), async (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    const user = req.user!;
+    const mode = String(req.body.mode || 'CANCEL').toUpperCase() as 'CANCEL' | 'EARLY_RETURN';
+    const reason = String(req.body.reason || '').trim();
+    const newEndDate = String(req.body.new_end_date || '').slice(0, 10);
+
+    if (!reason) {
+      res.status(400).json({ error: 'Please provide a reason for recalling or shortening this leave.' });
+      return;
+    }
+
+    const pool = getPool();
+    const [rows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT id, ref_code, user_id, start_date, end_date, working_days, day_part, status
+       FROM leave_requests WHERE id = ?`,
+      [id]
+    );
+    const lr = rows[0];
+    if (!lr) {
+      res.status(404).json({ error: 'Leave request not found.' });
+      return;
+    }
+    if (String(lr.status) !== 'APPROVED') {
+      res.status(409).json({ error: 'Only approved leave requests can be recalled or shortened.' });
+      return;
+    }
+
+    const startIso = toDateOnlyString(lr.start_date);
+    const currentEndIso = toDateOnlyString(lr.end_date);
+    const nowSql = toSqlDateTime(new Date());
+
+    if (mode === 'CANCEL') {
+      await pool.execute(
+        `UPDATE leave_requests SET status='CANCELLED', recalled_by=?, recalled_at=?, recall_reason=? WHERE id=?`,
+        [user.id, nowSql, reason, id]
+      );
+      await pool.execute(
+        `INSERT INTO approval_audit_logs (module, record_id, actor_id, action, is_exec_override, comment)
+         VALUES ('leave', ?, ?, 'ADMIN_RECALLED_CANCELLED', 0, ?)`,
+        [id, user.id, `Recalled/Cancelled approved leave: ${reason}`]
+      );
+      void deleteLeaveFromGoogleCalendar(id);
+      void sendLeaveRecallEmail(id, 'CANCEL', reason);
+      res.json({ ok: true, status: 'CANCELLED' });
+      return;
+    }
+
+    if (mode === 'EARLY_RETURN') {
+      if (!newEndDate || newEndDate < startIso || newEndDate >= currentEndIso) {
+        res.status(400).json({
+          error: `Early return date must be between ${startIso} and the day before ${currentEndIso}.`,
+        });
+        return;
+      }
+      const holidaySet = await getHolidaySet(startIso, newEndDate);
+      let updatedDays = calculateWorkingDays(startIso, newEndDate, holidaySet);
+      if (updatedDays <= 0) {
+        res.status(400).json({ error: 'Updated range has 0 working days; use Full Recall / Cancel instead.' });
+        return;
+      }
+      if (String(lr.day_part || 'FULL') !== 'FULL' && startIso === newEndDate && updatedDays === 1) {
+        updatedDays = 0.5;
+      }
+
+      await pool.execute(
+        `UPDATE leave_requests
+         SET end_date=?, working_days=?, recalled_by=?, recalled_at=?, recall_reason=?
+         WHERE id=?`,
+        [newEndDate, updatedDays, user.id, nowSql, reason, id]
+      );
+      await pool.execute(
+        `INSERT INTO approval_audit_logs (module, record_id, actor_id, action, is_exec_override, comment)
+         VALUES ('leave', ?, ?, 'ADMIN_EARLY_RETURN', 0, ?)`,
+        [
+          id,
+          user.id,
+          `Shortened end date from ${currentEndIso} to ${newEndDate} (${lr.working_days}d -> ${updatedDays}d): ${reason}`,
+        ]
+      );
+      void generateAndPersistLeaveApprovalPdf(id);
+      void syncLeaveToGoogleCalendar(id);
+      void sendLeaveRecallEmail(id, 'EARLY_RETURN', reason);
+      res.json({ ok: true, end_date: newEndDate, working_days: updatedDays });
+      return;
+    }
+
+    res.status(400).json({ error: 'Invalid recall mode.' });
   } catch (err) {
     next(err);
   }

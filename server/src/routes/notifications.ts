@@ -21,6 +21,7 @@ notificationsRouter.get('/', requireAuth, async (req, res, next) => {
   try {
     const pool = getPool();
     const user = req.user!;
+    const isAdmin = hasRole(user, 'ADMIN');
     const isExec = hasRole(user, 'SENIOR_MGMT');
     const isGm = hasRole(user, 'GM');
     const isFinance = hasRole(user, 'FINANCE');
@@ -107,6 +108,53 @@ notificationsRouter.get('/', requireAuth, async (req, res, next) => {
       }
     }
 
+    // 1b. Role-aware actionable Leave requests (Strict 2-step: ADMIN -> SENIOR_MGMT)
+    if (isAdmin || isExec) {
+      const [lvRows] = await pool.query<mysql.RowDataPacket[]>(
+        `SELECT lr.id, lr.ref_code, lr.leave_type, lr.start_date, lr.end_date, lr.working_days,
+                lr.status, lr.updated_at, u.name AS employee_name, e.code AS entity_code
+         FROM leave_requests lr
+         JOIN users u ON u.id = lr.user_id
+         JOIN entities e ON e.id = lr.entity_id
+         WHERE lr.status IN ('PENDING_ADMIN', 'PENDING_EXEC')
+         ORDER BY lr.updated_at DESC
+         LIMIT 25`
+      );
+      for (const lv of lvRows) {
+        const lid = Number(lv.id);
+        const st = String(lv.status);
+        const ref = lv.ref_code ? String(lv.ref_code) : `LV-${lid}`;
+        const startStr = lv.start_date instanceof Date ? lv.start_date.toISOString().slice(0, 10) : String(lv.start_date).slice(0, 10);
+        if (st === 'PENDING_ADMIN' && isAdmin) {
+          actionCount += 1;
+          items.push({
+            id: `act-lv-adm-${lid}`,
+            kind: 'ACTION',
+            module: 'LEAVE',
+            recordId: lid,
+            title: `Leave review: ${lv.employee_name} (${lv.working_days}d)`,
+            subtitle: `${ref} · ${lv.entity_code} · Starts ${startStr}`,
+            href: `/leave?id=${lid}`,
+            createdAt: String(lv.updated_at),
+            urgent: true,
+          });
+        } else if (st === 'PENDING_EXEC' && isExec) {
+          actionCount += 1;
+          items.push({
+            id: `act-lv-exec-${lid}`,
+            kind: 'ACTION',
+            module: 'LEAVE',
+            recordId: lid,
+            title: `Final leave approval: ${lv.employee_name} (${lv.working_days}d)`,
+            subtitle: `${ref} · ${lv.entity_code} · Admin endorsed`,
+            href: `/leave?id=${lid}`,
+            createdAt: String(lv.updated_at),
+            urgent: true,
+          });
+        }
+      }
+    }
+
     // 2. Recent audit log activity
     const [logs] = await pool.query<mysql.RowDataPacket[]>(
       `SELECT l.id, l.module, l.record_id, l.action, l.comment, l.created_at, u.name AS actor_name
@@ -128,7 +176,12 @@ notificationsRouter.get('/', requireAuth, async (req, res, next) => {
         recordId: Number(l.record_id),
         title: `${l.actor_name} · ${actionLabel}`,
         subtitle: l.comment ? String(l.comment) : `${l.module}`,
-        href: l.module === 'PROCUREMENT' || l.module === 'FINANCE_MEMO' ? `/memos?id=${l.record_id}` : '/',
+        href:
+          l.module === 'PROCUREMENT' || l.module === 'FINANCE_MEMO'
+            ? `/memos?id=${l.record_id}`
+            : String(l.module).toLowerCase() === 'leave'
+              ? `/leave?id=${l.record_id}`
+              : '/',
         createdAt: String(l.created_at),
         urgent: false,
       });

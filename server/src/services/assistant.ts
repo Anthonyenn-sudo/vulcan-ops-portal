@@ -3,6 +3,7 @@ import { config } from '../config.js';
 import { getPool } from '../db/pool.js';
 import { hasRole } from '../middleware/auth.js';
 import type { AuthUser } from '../types.js';
+import { getUserLeaveBalance, toDateOnlyString } from './leave.js';
 
 export interface AssistantMessage {
   role: 'user' | 'assistant';
@@ -197,6 +198,39 @@ async function buildLiveContext(
     }
   }
 
+  // Live Leave Management snapshot (user's balance + team schedule + upcoming Ghana public holidays)
+  const currentYear = now.getUTCFullYear();
+  let leaveContextSection = '';
+  try {
+    const myBal = await getUserLeaveBalance(user.id, currentYear);
+    const [leaveRows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT lr.id, lr.ref_code, lr.leave_type, lr.start_date, lr.end_date, lr.working_days, lr.day_part,
+              lr.status, u.name AS employee_name, e.code AS entity_code, hu.name AS handover_name
+       FROM leave_requests lr
+       JOIN users u ON u.id = lr.user_id
+       JOIN entities e ON e.id = lr.entity_id
+       LEFT JOIN users hu ON hu.id = lr.handover_user_id
+       WHERE lr.status IN ('PENDING_ADMIN', 'PENDING_EXEC', 'APPROVED')
+       ORDER BY lr.start_date DESC
+       LIMIT 40`
+    );
+    const [holRows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT holiday_date, name FROM public_holidays WHERE holiday_date >= CURDATE() ORDER BY holiday_date ASC LIMIT 12`
+    );
+    const leaveLines = leaveRows.map(
+      (l) =>
+        `• [${l.ref_code}] ${l.employee_name} (${l.entity_code}) | ${l.leave_type} | ${toDateOnlyString(l.start_date)} → ${toDateOnlyString(l.end_date)} (${l.working_days}d${l.day_part && l.day_part !== 'FULL' ? ` ${l.day_part}` : ''}) | Status: ${l.status}${l.handover_name ? ` | Cover: ${l.handover_name}` : ''}`
+    );
+    const holLines = holRows.map((h) => `${toDateOnlyString(h.holiday_date)}: ${h.name}`).join('; ');
+    leaveContextSection = [
+      `Signed-in User's ${currentYear} Leave Balance: Total Entitled=${myBal.total_entitled}d (Base=${myBal.annual_days}d, CarryOver=${myBal.carry_over_days}d), Used Annual=${myBal.used_annual}d, Pending Annual=${myBal.pending_annual}d, Remaining Annual=${myBal.remaining_annual}d, Sick Used=${myBal.used_sick}d.`,
+      `Upcoming Ghana Public Holidays: ${holLines || 'None loaded'}`,
+      `Active & Upcoming Team Leave Requests (${leaveLines.length}):\n${leaveLines.join('\n') || 'None'}`,
+    ].join('\n');
+  } catch {
+    leaveContextSection = '';
+  }
+
   const contextText = [
     `Current UTC Time: ${now.toISOString()}`,
     `Signed-in User: ${user.name} (${user.job_title}) | Roles: ${user.roles.join(', ')} | Entities: ${user.entity_codes.join(', ')}`,
@@ -206,6 +240,7 @@ async function buildLiveContext(
     `Committed Spend by Cost Type (GHS norm): ${JSON.stringify(spendByCostType)}`,
     `Committed Spend by Category (GHS norm): ${JSON.stringify(spendByCategory)}`,
     `Overdue Open Requests (${overdueItems.length}): ${overdueItems.join('; ') || 'None'}`,
+    leaveContextSection,
     focusRequestId ? `Focus Request ID: #${focusRequestId} (attached files, if any, are included as multimodal documents below).` : '',
     `Visible Procurement & Finance Memos (${memoSummaries.length}):\n${memoSummaries.join('\n\n') || 'No memos recorded yet.'}`,
   ]
@@ -238,6 +273,7 @@ export async function askVulcanAssistant(opts: {
           `Be concise, crisp, and practical. Use exact numbers, GHS/USD formatting, vendor names, and memo reference codes from the live database snapshot below.`,
           `Never invent memos, amounts, or contract terms that are not in the snapshot or attached documents. If a document or data point isn't present, say so clearly.`,
           `Remember strict role separation: SENIOR_MGMT selects winning quotes, the original requester drafts the Finance Memo, GM approves/locks the memo PDF, and FINANCE marks Paid & Closed.`,
+          `For Leave Management: default entitlement is 21 working days/yr (excluding weekends & Ghana statutory holidays), strict 2-step approval (ADMIN → SENIOR_MGMT), and only one colleague per subsidiary may be on planned leave at a time.`,
           `When summarizing attached quotes or contracts, highlight key prices, warranties, payment terms, delivery timelines, and cancellation/risk clauses.`,
           `\n--- LIVE VULCAN DATABASE SNAPSHOT ---\n${contextText}`,
         ].join('\n'),

@@ -678,7 +678,88 @@ export async function runSlaReminderSweep(opts?: { forceOutsideHours?: boolean }
     }
   }
 
-  return { checked: rows.length, sent };
+  // Also check pending Leave requests (PENDING_ADMIN -> ADMIN, PENDING_EXEC -> SENIOR_MGMT)
+  const [leaveRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT lr.id, lr.ref_code, lr.leave_type, lr.start_date, lr.end_date, lr.working_days,
+            lr.status, lr.stage_entered_at, lr.stage_due_at,
+            u.name AS employee_name, u.primary_email AS employee_email, e.code AS entity_code
+     FROM leave_requests lr
+     JOIN users u ON u.id = lr.user_id
+     JOIN entities e ON e.id = lr.entity_id
+     WHERE lr.status IN ('PENDING_ADMIN', 'PENDING_EXEC') AND lr.stage_due_at IS NOT NULL`
+  );
+
+  const admins = await getUsersByRole('ADMIN');
+  for (const lv of leaveRows) {
+    const enteredMs = lv.stage_entered_at
+      ? new Date(String(lv.stage_entered_at).replace(' ', 'T') + 'Z').getTime()
+      : now.getTime() - 3_600_000;
+    const dueMs = new Date(String(lv.stage_due_at).replace(' ', 'T') + 'Z').getTime();
+    if (Number.isNaN(dueMs)) continue;
+
+    const totalMs = Math.max(3_600_000, dueMs - enteredMs);
+    const remainingMs = dueMs - now.getTime();
+    const elapsedRatio = (now.getTime() - enteredMs) / totalMs;
+
+    let reminderType: 'NUDGE_50' | 'WARNING_2H' | 'OVERDUE_ESCALATION' | null = null;
+    let tone: 'default' | 'warning' | 'urgent' = 'default';
+    if (remainingMs <= 0) {
+      reminderType = 'OVERDUE_ESCALATION';
+      tone = 'urgent';
+    } else if (remainingMs <= 2 * 3_600_000) {
+      reminderType = 'WARNING_2H';
+      tone = 'warning';
+    } else if (elapsedRatio >= 0.5) {
+      reminderType = 'NUDGE_50';
+      tone = 'default';
+    }
+    if (!reminderType) continue;
+
+    const st = String(lv.status);
+    const stepLabel = st === 'PENDING_ADMIN' ? 'Admin Leave Review' : 'Final Exec Leave Approval';
+    const recipients = st === 'PENDING_ADMIN' ? admins : execs;
+    const ref = String(lv.ref_code || `LV-${lv.id}`);
+    const startStr = lv.start_date instanceof Date ? lv.start_date.toISOString().slice(0, 10) : String(lv.start_date).slice(0, 10);
+    const endStr = lv.end_date instanceof Date ? lv.end_date.toISOString().slice(0, 10) : String(lv.end_date).slice(0, 10);
+    const cc =
+      reminderType === 'OVERDUE_ESCALATION'
+        ? Array.from(new Set([String(lv.employee_email).toLowerCase(), ...execs.map((e) => e.email.toLowerCase())]))
+        : undefined;
+
+    const html = buildBrandedEmail({
+      eyebrow: `${ref} · LEAVE ${reminderType.replace(/_/g, ' ')}`,
+      headline: `${reminderType === 'OVERDUE_ESCALATION' ? 'Overdue' : 'Reminder'}: ${stepLabel}`,
+      intro:
+        reminderType === 'OVERDUE_ESCALATION'
+          ? 'This leave request has passed its approval SLA. Please review so the employee can finalize plans.'
+          : 'Friendly reminder that this leave request is waiting on your review.',
+      rows: [
+        { label: 'Employee', value: `${lv.employee_name} (${lv.entity_code})` },
+        { label: 'Leave Type', value: String(lv.leave_type) },
+        { label: 'Dates', value: `${startStr} → ${endStr} (${lv.working_days}d)` },
+        { label: 'Due By', value: formatUtcDateTime(String(lv.stage_due_at)) },
+      ],
+      ctaLabel: 'Review Leave Request',
+      ctaUrl: `${config.appUrl.replace(/\/$/, '')}/leave?id=${lv.id}`,
+      tone,
+    });
+
+    for (const rec of recipients) {
+      const r = await sendLoggedEmail({
+        module: 'LEAVE',
+        recordId: Number(lv.id),
+        stageKey: st,
+        reminderType,
+        to: rec.email,
+        cc: cc?.filter((c) => c !== rec.email.toLowerCase()),
+        subject: `[${ref}] ${reminderType === 'OVERDUE_ESCALATION' ? 'Overdue' : 'Reminder'}: ${stepLabel} — ${lv.employee_name}`,
+        html,
+      });
+      if (r.sent) sent += 1;
+    }
+  }
+
+  return { checked: rows.length + leaveRows.length, sent };
 }
 
 /**
@@ -696,38 +777,93 @@ export async function runMorningDigest(): Promise<{ usersEmailed: number; totalO
      ORDER BY COALESCE(pr.stage_due_at, '9999-12-31') ASC`
   );
 
-  const byRecipient = new Map<string, { name: string; items: mysql.RowDataPacket[] }>();
+  const byRecipient = new Map<
+    string,
+    { name: string; items: { label: string; value: string }[] }
+  >();
   for (const pr of rows) {
     const recs = await getStageRecipients(String(pr.status), Number(pr.requester_id));
+    const code = pr.ref_code ? String(pr.ref_code) : pr.entity_code ? String(pr.entity_code) : 'GRP';
+    const overdue =
+      pr.stage_due_at &&
+      new Date(String(pr.stage_due_at).replace(' ', 'T') + 'Z').getTime() < Date.now();
     for (const rec of recs) {
       const key = rec.email.toLowerCase();
       if (!byRecipient.has(key)) byRecipient.set(key, { name: rec.name, items: [] });
-      byRecipient.get(key)!.items.push(pr);
+      byRecipient.get(key)!.items.push({
+        label: `${code}${overdue ? ' · OVERDUE' : ''}`,
+        value: `${pr.title} (${stageActionLabel(String(pr.status))})`,
+      });
     }
   }
 
+  // Pending Leave approvals for ADMIN / SENIOR_MGMT
+  const [pendingLeaves] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT lr.id, lr.ref_code, lr.status, lr.working_days, lr.start_date, lr.stage_due_at,
+            u.name AS employee_name, e.code AS entity_code
+     FROM leave_requests lr
+     JOIN users u ON u.id = lr.user_id
+     JOIN entities e ON e.id = lr.entity_id
+     WHERE lr.status IN ('PENDING_ADMIN', 'PENDING_EXEC')
+     ORDER BY lr.start_date ASC`
+  );
+  const digestAdmins = await getUsersByRole('ADMIN');
+  const digestExecs = await getUsersByRole('SENIOR_MGMT');
+  for (const lv of pendingLeaves) {
+    const recs = String(lv.status) === 'PENDING_ADMIN' ? digestAdmins : digestExecs;
+    const ref = String(lv.ref_code || `LV-${lv.id}`);
+    const overdue =
+      lv.stage_due_at &&
+      new Date(String(lv.stage_due_at).replace(' ', 'T') + 'Z').getTime() < Date.now();
+    const startStr =
+      lv.start_date instanceof Date ? lv.start_date.toISOString().slice(0, 10) : String(lv.start_date).slice(0, 10);
+    for (const rec of recs) {
+      const key = rec.email.toLowerCase();
+      if (!byRecipient.has(key)) byRecipient.set(key, { name: rec.name, items: [] });
+      byRecipient.get(key)!.items.push({
+        label: `${ref}${overdue ? ' · OVERDUE' : ''}`,
+        value: `Leave (${lv.status === 'PENDING_ADMIN' ? 'Admin Review' : 'Final Exec'}): ${lv.employee_name} (${lv.entity_code}, ${lv.working_days}d from ${startStr})`,
+      });
+    }
+  }
+
+  // Who is on leave today / starting tomorrow across Vulcan Group
   const todayKey = new Date().toISOString().slice(0, 10);
+  const tomorrowKey = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+  const [awayRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT lr.ref_code, lr.leave_type, lr.start_date, lr.end_date,
+            u.name AS employee_name, e.code AS entity_code, hu.name AS handover_name
+     FROM leave_requests lr
+     JOIN users u ON u.id = lr.user_id
+     JOIN entities e ON e.id = lr.entity_id
+     LEFT JOIN users hu ON hu.id = lr.handover_user_id
+     WHERE lr.status = 'APPROVED' AND lr.start_date <= ? AND lr.end_date >= ?
+     ORDER BY lr.start_date ASC`,
+    [tomorrowKey, todayKey]
+  );
+
+  const awaySummaryRows = awayRows.slice(0, 6).map((a) => {
+    const startStr = a.start_date instanceof Date ? a.start_date.toISOString().slice(0, 10) : String(a.start_date).slice(0, 10);
+    const endStr = a.end_date instanceof Date ? a.end_date.toISOString().slice(0, 10) : String(a.end_date).slice(0, 10);
+    const tag = startStr > todayKey ? 'Starts Tomorrow' : 'On Leave Today';
+    return {
+      label: tag,
+      value: `${a.employee_name} (${a.entity_code}) · ${startStr} → ${endStr}${a.handover_name ? ` · Cover: ${a.handover_name}` : ''}`,
+    };
+  });
+
   let usersEmailed = 0;
 
   for (const [email, payload] of byRecipient.entries()) {
-    const summaryRows = payload.items.slice(0, 10).map((it) => {
-      const code = it.ref_code ? String(it.ref_code) : it.entity_code ? String(it.entity_code) : 'GRP';
-      const overdue =
-        it.stage_due_at &&
-        new Date(String(it.stage_due_at).replace(' ', 'T') + 'Z').getTime() < Date.now();
-      return {
-        label: `${code}${overdue ? ' · OVERDUE' : ''}`,
-        value: `${it.title} (${stageActionLabel(String(it.status))})`,
-      };
-    });
+    const summaryRows = [...payload.items.slice(0, 10), ...awaySummaryRows];
 
     const html = buildBrandedEmail({
       eyebrow: `Morning Action Digest · ${todayKey}`,
       headline: `Good morning, ${payload.name.split(' ')[0]}`,
-      intro: `You have ${payload.items.length} procurement item${payload.items.length === 1 ? '' : 's'} waiting on your action today.`,
+      intro: `You have ${payload.items.length} open action${payload.items.length === 1 ? '' : 's'} (Memos & Leave) waiting on you today.${awayRows.length > 0 ? ` ${awayRows.length} colleague(s) are away today or starting tomorrow.` : ''}`,
       rows: summaryRows,
-      ctaLabel: 'Open Memos Dashboard',
-      ctaUrl: `${config.appUrl.replace(/\/$/, '')}/memos`,
+      ctaLabel: 'Open Vulcan Portal',
+      ctaUrl: `${config.appUrl.replace(/\/$/, '')}/`,
       tone: 'default',
     });
 
@@ -743,5 +879,5 @@ export async function runMorningDigest(): Promise<{ usersEmailed: number; totalO
     if (res.sent) usersEmailed += 1;
   }
 
-  return { usersEmailed, totalOpenItems: rows.length };
+  return { usersEmailed, totalOpenItems: rows.length + pendingLeaves.length };
 }
