@@ -126,10 +126,14 @@ export function MemosPage() {
   const { user, entities, entityFilter, toast } = useApp();
   const [searchParams, setSearchParams] = useSearchParams();
   const [data, setData] = useState<ProcurementPayload | null>(null);
+  const [allMemosForStats, setAllMemosForStats] = useState<ProcurementRequest[]>([]);
   const [categories, setCategories] = useState<MemoCategory[]>([]);
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [costTypeFilter, setCostTypeFilter] = useState<string>('ALL');
+  const [subDateRange, setSubDateRange] = useState<'ALL' | 'MONTH' | '30D' | 'QUARTER' | 'YEAR'>('ALL');
+  const [subCostType, setSubCostType] = useState<'ALL' | 'OVERHEAD' | 'PROJECT'>('ALL');
+  const [subCategoryId, setSubCategoryId] = useState<string>('ALL');
   const [selected, setSelected] = useState<ProcurementRequest | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
@@ -175,10 +179,11 @@ export function MemosPage() {
   const load = async (silent = false) => {
     if (!silent) setLoading(true);
     try {
-      const [res, catRes] = await Promise.all([
+      const [res, allRes, catRes] = await Promise.all([
         api<ProcurementPayload>(
           `/api/procurement?entity=${entityFilter}&status=${statusFilter}&costType=${costTypeFilter}`
         ),
+        api<ProcurementPayload>('/api/procurement?entity=ALL&status=ALL&costType=ALL').catch(() => null),
         categories.length
           ? Promise.resolve({ categories })
           : api<{ categories: MemoCategory[] }>('/api/procurement/categories').catch(() => ({
@@ -186,6 +191,7 @@ export function MemosPage() {
             })),
       ]);
       setData(res);
+      setAllMemosForStats(allRes ? allRes.items : res.items);
       if (catRes.categories.length && categories.length === 0) {
         setCategories(catRes.categories);
       }
@@ -805,9 +811,9 @@ export function MemosPage() {
           </div>
         </section>
 
-        {/* Card 2: Entity Spend 2x2 Grid (with real company logos!) */}
+        {/* Card 2: By Subsidiary — Filterable List View */}
         <section className="rounded-[24px] bg-white p-5 shadow-[0_10px_30px_-16px_rgba(15,23,42,0.14)] ring-1 ring-slate-200/70">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <h2 className="font-[var(--font-display)] text-lg font-bold text-slate-900">
               By Subsidiary
             </h2>
@@ -816,33 +822,172 @@ export function MemosPage() {
             </span>
           </div>
 
-          <div className="mt-4 grid grid-cols-2 gap-3">
-            {(['VCH', 'SCL', 'VNR', 'ALP'] as EntityCode[]).map((code) => {
-              const meta = ENTITY_LOGOS[code];
-              const stat = data?.byEntity[code] ?? { count: 0, committedGhs: 0 };
-              return (
-                <div
-                  key={code}
-                  className="flex flex-col items-center rounded-2xl bg-slate-50 p-4 text-center ring-1 ring-slate-100"
-                >
-                  <div className="flex h-11 w-full items-center justify-center rounded-xl bg-white px-2.5 shadow-xs">
-                    <img
-                      src={meta.logo}
-                      alt={meta.name}
-                      className="max-h-7 w-full object-contain"
-                    />
+          {/* Filters: Date Range, Memo Type, Category */}
+          <div className="mt-3 grid grid-cols-3 gap-1.5">
+            <select
+              value={subDateRange}
+              onChange={(e) => setSubDateRange(e.target.value as typeof subDateRange)}
+              aria-label="Filter by date range"
+              className="min-h-[34px] rounded-xl border border-slate-200 bg-slate-50 px-2 text-[11px] font-semibold text-slate-700 outline-none focus:border-[#064E3B]"
+            >
+              <option value="ALL">All Time</option>
+              <option value="MONTH">This Month</option>
+              <option value="30D">Last 30d</option>
+              <option value="QUARTER">This Qtr</option>
+              <option value="YEAR">This Year</option>
+            </select>
+            <select
+              value={subCostType}
+              onChange={(e) => setSubCostType(e.target.value as typeof subCostType)}
+              aria-label="Filter by memo type"
+              className="min-h-[34px] rounded-xl border border-slate-200 bg-slate-50 px-2 text-[11px] font-semibold text-slate-700 outline-none focus:border-[#064E3B]"
+            >
+              <option value="ALL">All Types</option>
+              <option value="OVERHEAD">Overhead</option>
+              <option value="PROJECT">Project</option>
+            </select>
+            <select
+              value={subCategoryId}
+              onChange={(e) => setSubCategoryId(e.target.value)}
+              aria-label="Filter by category"
+              className="min-h-[34px] rounded-xl border border-slate-200 bg-slate-50 px-2 text-[11px] font-semibold text-slate-700 outline-none focus:border-[#064E3B]"
+            >
+              <option value="ALL">All Cat.</option>
+              {categories.map((c) => (
+                <option key={c.id} value={String(c.id)}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {(() => {
+            const fx = data?.fxRate ?? 15.5;
+            const now = new Date();
+            const matched = allMemosForStats.filter((m) => {
+              if (subCostType !== 'ALL' && m.cost_type !== subCostType) return false;
+              if (subCategoryId !== 'ALL' && String(m.category_id ?? '') !== subCategoryId) return false;
+              if (subDateRange !== 'ALL') {
+                const dt = new Date(String(m.created_at).replace(' ', 'T'));
+                if (Number.isNaN(dt.getTime())) return false;
+                if (subDateRange === 'MONTH') {
+                  if (dt.getUTCFullYear() !== now.getUTCFullYear() || dt.getUTCMonth() !== now.getUTCMonth()) return false;
+                } else if (subDateRange === '30D') {
+                  if (now.getTime() - dt.getTime() > 30 * 86_400_000) return false;
+                } else if (subDateRange === 'QUARTER') {
+                  const qNow = Math.floor(now.getUTCMonth() / 3);
+                  if (dt.getUTCFullYear() !== now.getUTCFullYear() || Math.floor(dt.getUTCMonth() / 3) !== qNow) return false;
+                } else if (subDateRange === 'YEAR') {
+                  if (dt.getUTCFullYear() !== now.getUTCFullYear()) return false;
+                }
+              }
+              return true;
+            });
+
+            const totals: Record<EntityCode, { count: number; committedGhs: number }> = {
+              VCH: { count: 0, committedGhs: 0 },
+              SCL: { count: 0, committedGhs: 0 },
+              VNR: { count: 0, committedGhs: 0 },
+              ALP: { count: 0, committedGhs: 0 },
+            };
+
+            for (const m of matched) {
+              const committed = m.status === 'WITH_FINANCE' || m.status === 'PAID_CLOSED';
+              const amtGhs =
+                m.memo && m.memo.approved_amount != null
+                  ? Number(m.memo.approved_amount) *
+                    (m.memo.currency === 'USD' ? Number(m.memo.fx_rate_to_ghs || fx) : 1)
+                  : 0;
+              if (m.entity_code && totals[m.entity_code]) {
+                totals[m.entity_code].count += 1;
+                if (committed) totals[m.entity_code].committedGhs += amtGhs;
+              } else if (m.is_shared_split && m.splits.length > 0) {
+                for (const sp of m.splits) {
+                  if (totals[sp.code]) {
+                    totals[sp.code].count += 1;
+                    if (committed) totals[sp.code].committedGhs += amtGhs * (sp.percentage / 100);
+                  }
+                }
+              }
+            }
+
+            const grandTotalGhs = (['VCH', 'SCL', 'VNR', 'ALP'] as EntityCode[]).reduce(
+              (acc, c) => acc + totals[c].committedGhs,
+              0
+            );
+            const hasActiveFilter = subDateRange !== 'ALL' || subCostType !== 'ALL' || subCategoryId !== 'ALL';
+
+            return (
+              <>
+                <div className="mt-3 divide-y divide-slate-100">
+                  {(['VCH', 'SCL', 'VNR', 'ALP'] as EntityCode[]).map((code) => {
+                    const meta = ENTITY_LOGOS[code];
+                    const stat = totals[code];
+                    const pct = grandTotalGhs > 0 ? Math.round((stat.committedGhs / grandTotalGhs) * 100) : 0;
+                    return (
+                      <div key={code} className="py-2.5">
+                        <div className="flex items-center gap-3">
+                          <div className="flex h-9 w-16 shrink-0 items-center justify-center rounded-lg bg-slate-50 px-1.5 ring-1 ring-slate-200/70">
+                            <img
+                              src={meta.logo}
+                              alt={meta.name}
+                              className="max-h-5 w-full object-contain"
+                            />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-baseline justify-between gap-2">
+                              <p className="truncate text-xs font-bold text-slate-900">
+                                {meta.name}{' '}
+                                <span className="font-[var(--font-mono)] text-[10px] font-medium text-slate-400">
+                                  ({stat.count})
+                                </span>
+                              </p>
+                              <p className="shrink-0 font-[var(--font-display)] text-xs font-extrabold text-slate-900 tabular-nums">
+                                ₵{stat.committedGhs.toLocaleString('en-US', { maximumFractionDigits: 0 })}
+                              </p>
+                            </div>
+                            <div className="mt-1.5 flex items-center gap-2">
+                              <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-100">
+                                <div
+                                  className="h-full rounded-full transition-all duration-300"
+                                  style={{ width: `${pct}%`, backgroundColor: meta.hex }}
+                                />
+                              </div>
+                              <span className="w-8 text-right font-[var(--font-mono)] text-[10px] text-slate-400 tabular-nums">
+                                {pct}%
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="mt-2 flex items-center justify-between border-t border-slate-200 pt-2.5 text-xs">
+                  <div className="flex items-center gap-2">
+                    <span className="font-semibold text-slate-500">Total Committed</span>
+                    {hasActiveFilter && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSubDateRange('ALL');
+                          setSubCostType('ALL');
+                          setSubCategoryId('ALL');
+                        }}
+                        className="text-[10px] font-semibold text-[#064E3B] hover:underline"
+                      >
+                        Reset
+                      </button>
+                    )}
                   </div>
-                  <p className="mt-2.5 text-xs font-bold text-slate-900">{code}</p>
-                  <p className="text-[10px] text-slate-500 tabular-nums">
-                    {stat.count} request{stat.count === 1 ? '' : 's'}
-                  </p>
-                  <span className="mt-2 rounded-full bg-white px-2.5 py-1 text-[10px] font-bold text-slate-800 ring-1 ring-slate-200/80 tabular-nums">
-                    ₵{stat.committedGhs.toLocaleString('en-US', { maximumFractionDigits: 0 })}
+                  <span className="font-[var(--font-display)] text-sm font-extrabold text-slate-900 tabular-nums">
+                    ₵{grandTotalGhs.toLocaleString('en-US', { maximumFractionDigits: 0 })}
                   </span>
                 </div>
-              );
-            })}
-          </div>
+              </>
+            );
+          })()}
         </section>
 
         {/* Card 3: Welcome & Quick Actions Orb Card (inspired serene panel) */}
