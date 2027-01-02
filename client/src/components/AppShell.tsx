@@ -9,9 +9,11 @@ import {
   CheckSquareOffset,
   GearSix,
   House,
+  Moon,
   Receipt,
   SignOut,
   Sparkle,
+  Sun,
   WarningCircle,
 } from '@phosphor-icons/react';
 import { useApp } from '../context/AppContext';
@@ -43,7 +45,7 @@ interface NotificationItem {
 }
 
 export function AppShell({ children }: { children: React.ReactNode }) {
-  const { user, logout, entityFilter, setEntityFilter, activeAccentHex } = useApp();
+  const { user, logout, entityFilter, setEntityFilter, activeAccentHex, theme, toggleTheme } = useApp();
   const location = useLocation();
   const navigate = useNavigate();
 
@@ -139,8 +141,22 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             })}
           </nav>
 
-          {/* Right: Notifications, Admin, Sign out, User Avatar */}
+          {/* Right: Theme Toggle, Notifications, Admin, Sign out, User Avatar */}
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={toggleTheme}
+              title={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+              aria-label={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+              className="flex h-10 w-10 items-center justify-center rounded-xl bg-slate-50 text-slate-700 ring-1 ring-slate-200/80 transition hover:bg-slate-100"
+            >
+              {theme === 'dark' ? (
+                <Sun size={19} weight="fill" className="text-amber-400" />
+              ) : (
+                <Moon size={19} weight="duotone" />
+              )}
+            </button>
+
             {/* Live Notifications Bell + Popover */}
             <div ref={notifRef} className="relative">
               <button

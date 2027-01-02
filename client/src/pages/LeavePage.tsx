@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
+  ArrowCounterClockwise,
   ArrowSquareOut,
   CalendarBlank,
   CaretLeft,
@@ -744,18 +745,34 @@ export function LeavePage() {
           })}
         </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            resetCreateForm();
-            setCreateOpen(true);
-          }}
-          className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full bg-[#064E3B] px-4 text-xs font-semibold text-white shadow-sm hover:bg-[#053d2b]"
-          aria-label="Request Leave"
-        >
-          <Plus size={15} weight="bold" />
-          <span className="hidden sm:inline">Request Leave</span>
-        </button>
+        <div className="flex items-center gap-2">
+          {canManage && (
+            <button
+              type="button"
+              onClick={() => {
+                setStatusFilter('APPROVED');
+                setTab('REQUESTS');
+              }}
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-3.5 text-xs font-semibold text-amber-900 shadow-xs transition hover:bg-amber-100"
+              title="View approved leaves to recall or record an early return"
+            >
+              <ArrowCounterClockwise size={15} weight="bold" />
+              <span className="hidden sm:inline">Recall / Early Return</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              resetCreateForm();
+              setCreateOpen(true);
+            }}
+            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full bg-[#064E3B] px-4 text-xs font-semibold text-white shadow-sm hover:bg-[#053d2b]"
+            aria-label="Request Leave"
+          >
+            <Plus size={15} weight="bold" />
+            <span className="hidden sm:inline">Request Leave</span>
+          </button>
+        </div>
       </div>
 
       {/* KPI Summary Strip */}
@@ -1147,6 +1164,24 @@ export function LeavePage() {
             </div>
           </div>
 
+          {canManage && tab === 'REQUESTS' && statusFilter === 'APPROVED' && (
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950">
+              <div className="flex items-center gap-2">
+                <ArrowCounterClockwise size={16} weight="bold" className="shrink-0 text-amber-700" />
+                <span>
+                  <strong>Admin Recall &amp; Early Return:</strong> Click any Approved leave below to cancel it or shorten its end date and restore unused days.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setStatusFilter('ALL')}
+                className="shrink-0 rounded-full bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-900 ring-1 ring-amber-200 hover:bg-amber-100"
+              >
+                Show all statuses
+              </button>
+            </div>
+          )}
+
           <div className="mt-4 divide-y divide-slate-100">
             {filteredRequests.length === 0 ? (
               <div className="rounded-2xl bg-slate-50 p-8 text-center text-xs text-slate-500">
@@ -1182,13 +1217,18 @@ export function LeavePage() {
                         </p>
                       </div>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className={cn('rounded-full px-2.5 py-0.5 text-[10px] font-bold', tMeta.badgeBg, tMeta.badgeText)}>
                         {tMeta.short}
                       </span>
                       <span className={cn('rounded-full px-2.5 py-0.5 text-[10px] font-bold', sMeta.className)}>
                         {sMeta.label}
                       </span>
+                      {canManage && item.status === 'APPROVED' && (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-[10px] font-bold text-amber-900">
+                          <ArrowCounterClockwise size={11} weight="bold" /> Recall / Early Return
+                        </span>
+                      )}
                     </div>
                   </button>
                 );

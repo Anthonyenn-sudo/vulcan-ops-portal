@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
   --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
@@ -26,6 +27,7 @@
     color: var(--color-ink);
     -webkit-font-smoothing: antialiased;
     -webkit-tap-highlight-color: transparent;
+    transition: background-color 180ms ease, color 180ms ease;
   }
 
   h1,
@@ -73,4 +75,294 @@
     transparent 4px,
     transparent 9px
   );
+}
+
+/* ============================================================================
+   NIGHT / DARK MODE — Calibrated Obsidian Slate Palette (zero harsh glare)
+   ============================================================================ */
+html.dark {
+  color-scheme: dark;
+  --color-canvas: #0b1117;
+  --color-surface: #141d26;
+  --color-ink: #f1f5f9;
+  --color-rule: #243140;
+}
+
+html.dark body {
+  background-color: #0b1117;
+  color: #f1f5f9;
+}
+
+/* App Shell & Bento Frame backgrounds */
+html.dark .bg-\[\#ECEEF2\],
+html.dark .bg-\[\#ECEEF2\]\/85 {
+  background-color: #0b1117 !important;
+}
+
+/* Primary elevated surfaces & sheets */
+html.dark .bg-white {
+  background-color: #141d26 !important;
+}
+html.dark .bg-white\/95,
+html.dark .bg-white\/96,
+html.dark .bg-white\/90 {
+  background-color: rgba(20, 29, 38, 0.96) !important;
+}
+html.dark .bg-white\/80,
+html.dark .bg-white\/60 {
+  background-color: rgba(20, 29, 38, 0.85) !important;
+}
+
+/* Secondary sub-surfaces, inputs & pills */
+html.dark .bg-slate-50,
+html.dark .bg-slate-50\/60,
+html.dark .bg-slate-50\/70,
+html.dark .bg-stone-50 {
+  background-color: #1a2531 !important;
+}
+html.dark .bg-slate-100,
+html.dark .bg-stone-100 {
+  background-color: #212e3c !important;
+}
+html.dark .bg-slate-200,
+html.dark .bg-slate-200\/60,
+html.dark .bg-stone-200,
+html.dark .bg-stone-300\/80 {
+  background-color: #283646 !important;
+}
+
+/* Active dark pills stay distinct from dark cards */
+html.dark .bg-\[\#111315\],
+html.dark .bg-\[\#0F172A\],
+html.dark .bg-\[\#0B0F17\] {
+  background-color: #064e3b !important;
+  color: #ffffff !important;
+}
+
+/* Hover surfaces */
+html.dark .hover\:bg-slate-50:hover,
+html.dark .hover\:bg-slate-50\/70:hover,
+html.dark .hover\:bg-slate-100:hover,
+html.dark .hover\:bg-stone-100:hover,
+html.dark .hover\:bg-white\/60:hover {
+  background-color: #233243 !important;
+}
+html.dark .hover\:bg-slate-200:hover {
+  background-color: #2c3d50 !important;
+}
+
+/* Borders, dividers & rings */
+html.dark .border-slate-100,
+html.dark .border-slate-200,
+html.dark .border-slate-200\/70,
+html.dark .border-slate-200\/90,
+html.dark .border-slate-300,
+html.dark .border-stone-200,
+html.dark .border-stone-300,
+html.dark .border-stone-300\/80 {
+  border-color: #243242 !important;
+}
+html.dark .divide-slate-100 > :not(:last-child),
+html.dark .divide-slate-200 > :not(:last-child),
+html.dark .divide-stone-200 > :not(:last-child) {
+  border-color: #223040 !important;
+}
+html.dark .ring-slate-200,
+html.dark .ring-slate-200\/70,
+html.dark .ring-slate-200\/80,
+html.dark .ring-slate-200\/90 {
+  --tw-ring-color: rgba(51, 68, 86, 0.85) !important;
+}
+
+/* Typography hierarchy */
+html.dark .text-slate-900,
+html.dark .text-\[\#0B0F17\] {
+  color: #f1f5f9 !important;
+}
+html.dark .text-slate-800 {
+  color: #e2e8f0 !important;
+}
+html.dark .text-slate-700,
+html.dark .text-stone-700 {
+  color: #cbd5e1 !important;
+}
+html.dark .text-slate-600,
+html.dark .text-stone-600 {
+  color: #94a3b8 !important;
+}
+html.dark .text-slate-500,
+html.dark .text-stone-500 {
+  color: #94a3b8 !important;
+}
+html.dark .text-slate-400,
+html.dark .text-stone-400 {
+  color: #64748b !important;
+}
+html.dark .hover\:text-slate-900:hover,
+html.dark .hover\:text-slate-800:hover {
+  color: #ffffff !important;
+}
+
+/* Soft tinted status cards & badges in dark mode */
+html.dark .bg-amber-50,
+html.dark .bg-amber-50\/60,
+html.dark .bg-amber-50\/90,
+html.dark .bg-amber-50\/40 {
+  background-color: rgba(217, 119, 6, 0.16) !important;
+}
+html.dark .bg-amber-100,
+html.dark .bg-amber-100\/90,
+html.dark .bg-amber-200 {
+  background-color: rgba(217, 119, 6, 0.28) !important;
+}
+html.dark .border-amber-200,
+html.dark .border-amber-300 {
+  border-color: rgba(245, 158, 11, 0.38) !important;
+}
+html.dark .ring-amber-200,
+html.dark .ring-amber-200\/70,
+html.dark .ring-amber-300,
+html.dark .ring-amber-400 {
+  --tw-ring-color: rgba(245, 158, 11, 0.42) !important;
+}
+html.dark .text-amber-950,
+html.dark .text-amber-900,
+html.dark .text-amber-800,
+html.dark .text-amber-700 {
+  color: #fcd34d !important;
+}
+
+html.dark .bg-emerald-50,
+html.dark .bg-emerald-50\/50 {
+  background-color: rgba(16, 185, 129, 0.14) !important;
+}
+html.dark .bg-emerald-100 {
+  background-color: rgba(16, 185, 129, 0.24) !important;
+}
+html.dark .border-emerald-200 {
+  border-color: rgba(16, 185, 129, 0.35) !important;
+}
+html.dark .ring-emerald-200 {
+  --tw-ring-color: rgba(16, 185, 129, 0.38) !important;
+}
+html.dark .text-emerald-950,
+html.dark .text-emerald-900,
+html.dark .text-emerald-800,
+html.dark .text-\[\#064E3B\] {
+  color: #6ee7b7 !important;
+}
+
+html.dark .bg-blue-50,
+html.dark .bg-blue-50\/60,
+html.dark .bg-sky-50 {
+  background-color: rgba(59, 130, 246, 0.16) !important;
+}
+html.dark .bg-blue-100 {
+  background-color: rgba(59, 130, 246, 0.26) !important;
+}
+html.dark .border-blue-200 {
+  border-color: rgba(96, 165, 250, 0.35) !important;
+}
+html.dark .text-blue-900,
+html.dark .text-blue-800,
+html.dark .text-sky-800 {
+  color: #93c5fd !important;
+}
+
+html.dark .bg-rose-50 {
+  background-color: rgba(244, 63, 94, 0.16) !important;
+}
+html.dark .bg-rose-100 {
+  background-color: rgba(244, 63, 94, 0.26) !important;
+}
+html.dark .border-rose-200 {
+  border-color: rgba(251, 113, 133, 0.35) !important;
+}
+html.dark .text-rose-800,
+html.dark .text-rose-700,
+html.dark .text-rose-600 {
+  color: #fda4af !important;
+}
+
+html.dark .bg-violet-50 {
+  background-color: rgba(139, 92, 246, 0.18) !important;
+}
+html.dark .text-violet-800 {
+  color: #c4b5fd !important;
+}
+
+/* Pending Actions Yellow Spotlight stays rich & legible in dark mode */
+html.dark .bg-\[\#FDE047\] {
+  background-color: #eab308 !important;
+  color: #0f172a !important;
+}
+html.dark .bg-\[\#FDE047\] * {
+  color: #0f172a !important;
+}
+html.dark .bg-\[\#FDE047\] .bg-white\/90,
+html.dark .bg-\[\#FDE047\] .bg-white\/80,
+html.dark .bg-\[\#FDE047\] .bg-white\/60 {
+  background-color: rgba(255, 255, 255, 0.88) !important;
+}
+
+/* Keep white ink on emerald primary buttons */
+html.dark .bg-\[\#064E3B\],
+html.dark .bg-\[\#064E3B\] * {
+  color: #ffffff !important;
+}
+
+/* Keep company logos crisp on dark surfaces */
+html.dark img[src*="/logos/"] {
+  background-color: rgba(255, 255, 255, 0.94);
+  border-radius: 6px;
+  padding: 2px 5px;
+}
+
+/* Inputs & placeholders in dark mode */
+html.dark input,
+html.dark select,
+html.dark textarea {
+  color: #f1f5f9;
+}
+html.dark input::placeholder,
+html.dark textarea::placeholder {
+  color: #64748b;
+}
+
+/* Soft hatched cells in dark mode */
+html.dark .hatched-cell {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgba(148, 163, 184, 0.14),
+    rgba(148, 163, 184, 0.14) 4px,
+    transparent 4px,
+    transparent 9px
+  );
+}
+html.dark [class*="repeating-linear-gradient(135deg,#f1f5f9"] {
+  background-image: repeating-linear-gradient(
+    135deg,
+    #18222e,
+    #18222e 4px,
+    #223040 4px,
+    #223040 8px
+  ) !important;
+}
+html.dark [class*="repeating-linear-gradient(135deg,#fee2e2"] {
+  background-image: repeating-linear-gradient(
+    135deg,
+    rgba(244, 63, 94, 0.2),
+    rgba(244, 63, 94, 0.2) 4px,
+    rgba(244, 63, 94, 0.32) 4px,
+    rgba(244, 63, 94, 0.32) 8px
+  ) !important;
+}
+html.dark [class*="repeating-linear-gradient(135deg,#e2e8f0"] {
+  background-image: repeating-linear-gradient(
+    135deg,
+    #243242,
+    #243242 4px,
+    #334155 4px,
+    #334155 8px
+  ) !important;
 }

@@ -17,6 +17,8 @@ interface AppContextValue {
   entityFilter: EntityFilter;
   setEntityFilter: (f: EntityFilter) => void;
   activeAccentHex: string;
+  theme: 'light' | 'dark';
+  toggleTheme: () => void;
   setUser: (u: User | null) => void;
   refreshSession: () => Promise<void>;
   logout: () => Promise<void>;
@@ -33,6 +35,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [entities, setEntities] = useState<Entity[]>([]);
   const [entityFilter, setEntityFilter] = useState<EntityFilter>('ALL');
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    if (typeof window === 'undefined') return 'light';
+    const saved = window.localStorage.getItem('vulcan_theme');
+    if (saved === 'dark' || saved === 'light') return saved;
+    return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  });
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.classList.toggle('dark', theme === 'dark');
+    window.localStorage.setItem('vulcan_theme', theme);
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) metaTheme.setAttribute('content', theme === 'dark' ? '#0B1117' : '#ffffff');
+  }, [theme]);
+
+  const toggleTheme = useCallback(() => {
+    setTheme((t) => (t === 'dark' ? 'light' : 'dark'));
+  }, []);
 
   const toast = useCallback((title: string, description?: string, tone: Toast['tone'] = 'success') => {
     const id = `${Date.now()}-${Math.random()}`;
@@ -93,6 +113,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         entityFilter,
         setEntityFilter,
         activeAccentHex,
+        theme,
+        toggleTheme,
         setUser,
         refreshSession,
         logout,
